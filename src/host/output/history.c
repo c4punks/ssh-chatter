@@ -81,6 +81,9 @@ static void session_history_navigate(session_ctx_t *ctx, int direction)
         /* The screen still holds the scrolled view; make the sink repaint
          * the full tail once instead of appending after stale content. */
         ctx->last_sink_history_total = 0U;
+        /* The sink only runs when a chunk is pending; force it so the
+         * repaint actually happens even in a quiet room. */
+        ctx->pending_should_sink = true;
     }
     session_scrollback_reset_position(ctx);
 
@@ -703,6 +706,10 @@ static void session_scrollback_navigate_common(session_ctx_t *ctx,
         }
         if (current_anchor >= latest_visible) {
             ctx->last_sink_history_total = 0U;
+            /* Returning to live from scrollback must repaint the newest
+             * chunk even when no message arrived while scrolled back;
+             * otherwise the tail after the last frame never appears. */
+            ctx->pending_should_sink = true;
             session_scrollback_reset_position(ctx);
             ctx->history_latest_notified = true;
             session_render_prompt(ctx, false);
@@ -714,6 +721,8 @@ static void session_scrollback_navigate_common(session_ctx_t *ctx,
             ctx, current_anchor, -1, retreat, &target_idx, &reached_boundary);
         if (!ok || target_idx >= latest_visible) {
             ctx->last_sink_history_total = 0U;
+            /* Same as above: force the tail repaint on the way back to live. */
+            ctx->pending_should_sink = true;
             session_scrollback_reset_position(ctx);
             ctx->history_latest_notified = true;
             session_render_prompt(ctx, false);
