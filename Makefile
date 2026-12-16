@@ -5,10 +5,12 @@ ENABLE_GC ?= 0
 ENABLE_LTO ?= 1
 # Release builds can opt into a portable x86-64 baseline instead of host-specific tuning.
 PORTABLE ?= 0
-ifeq ($(PORTABLE),1)
-PORTABLE_CFLAGS := -march=x86-64 -mtune=generic
-else
+PORTABLE_MODE := $(if $(filter 1,$(PORTABLE)),portable,default)
 PORTABLE_CFLAGS :=
+PORTABLE_NO_NATIVE :=
+ifeq ($(filter 1,$(PORTABLE)),1)
+PORTABLE_CFLAGS := -march=x86-64 -mtune=generic
+PORTABLE_NO_NATIVE := -march=native -mtune=native
 endif
 
 # The C compiler to use
@@ -25,7 +27,7 @@ LTO_JOBS := $(shell jobs=$$(( $(LTO_NPROC) / 4 )); if [ $$jobs -lt 1 ]; then job
 # ==============================================================================
 SRC_DIR := src
 INCLUDE_DIR := include
-BUILD_DIR := build
+BUILD_DIR := build/$(PORTABLE_MODE)
 TTAK_DIR := lib/libttak
 INIH_DIR := lib/inih
 DOORGAME_DIR := lib/doorgame
@@ -113,6 +115,7 @@ CFLAGS = -std=c2x -Ofast \
               -MMD -MP
 
 CFLAGS += $(CFLAGS_EXTRA) $(PORTABLE_CFLAGS)
+CFLAGS := $(filter-out $(PORTABLE_NO_NATIVE),$(CFLAGS))
 
 # ==============================================================================
 # LINKER FLAGS (LDFLAGS) - Extreme Security and Optimization
