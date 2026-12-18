@@ -507,6 +507,8 @@ static bool session_read_line(session_ctx_t *ctx, char *buf, size_t max_len, boo
 
     size_t length = 0U;
     buf[0] = '\0';
+    ctx->codepage_ctx = (session_codepage_context_t){0};
+    ctx->multibyte_input_length = 0U;
     while (length + 1U < max_len) {
         char ch = '\0';
         const int read_result = session_transport_read(ctx, &ch, 1, -1);
@@ -515,16 +517,39 @@ static bool session_read_line(session_ctx_t *ctx, char *buf, size_t max_len, boo
         }
 
         if (ch == '\r' || ch == '\n') {
+            ctx->codepage_ctx = (session_codepage_context_t){0};
+            ctx->multibyte_input_length = 0U;
             session_channel_write(ctx, "\r\n", 2U);
             session_channel_flush(ctx);
             break;
         }
 
         if (ch == '\b' || (unsigned char)ch == 0x7fU) {
+            if (ctx->codepage_ctx.state != 0 ||
+                ctx->multibyte_input_length > 0U) {
+                ctx->codepage_ctx = (session_codepage_context_t){0};
+                ctx->multibyte_input_length = 0U;
+                continue;
+            }
             if (length > 0U) {
-                --length;
+                const size_t char_len =
+                    session_utf8_prev_char_len(buf, length);
+                const size_t remove =
+                    (char_len > 0U && char_len <= length) ? char_len : 1U;
+                const bool mask = mask_input || session_is_password_command(buf);
+                int erase_cols = 1;
+                if (!mask) {
+                    erase_cols =
+                        session_utf8_char_width(&buf[length - remove], remove);
+                    if (erase_cols <= 0) {
+                        erase_cols = 1;
+                    }
+                }
+                length -= remove;
                 buf[length] = '\0';
-                session_channel_write(ctx, "\b \b", 3U);
+                for (int col = 0; col < erase_cols; ++col) {
+                    session_channel_write(ctx, "\b \b", 3U);
+                }
                 session_channel_flush(ctx);
             }
             continue;
@@ -534,13 +559,30 @@ static bool session_read_line(session_ctx_t *ctx, char *buf, size_t max_len, boo
             continue;
         }
 
+        char encoded[32];
+        bool pending_multibyte = false;
+        size_t encoded_len = session_decode_input_byte(
+            ctx, (unsigned char)ch, encoded, sizeof(encoded),
+            &pending_multibyte);
+        if (encoded_len == 0U) {
+            if (pending_multibyte) {
+                continue;
+            }
+            encoded[0] = '?';
+            encoded_len = 1U;
+        }
+        if (length + encoded_len >= max_len) {
+            continue;
+        }
+
         const bool mask = mask_input || session_is_password_command(buf);
-        buf[length++] = ch;
+        memcpy(&buf[length], encoded, encoded_len);
+        length += encoded_len;
         buf[length] = '\0';
         if (mask) {
             session_channel_write(ctx, "*", 1U);
         } else {
-            session_channel_write(ctx, &ch, 1U);
+            session_local_echo_bytes(ctx, encoded, encoded_len);
         }
         session_channel_flush(ctx);
     }
@@ -1378,29 +1420,6 @@ static void *session_thread(void *arg)
 
         if (read_result > 0) {
             session_mark_activity(ctx);
-            if (ctx->cp437_input_enabled && ctx->active_codepage == SESSION_CODEPAGE_AUTO) {
-                bool has_non_ascii = false;
-                for (int idx = 0; idx < read_result; ++idx) {
-                    if ((unsigned char)buffer[idx] >= 0x80U) {
-                        has_non_ascii = true;
-                        break;
-                    }
-                }
-                if (has_non_ascii) {
-                    session_codepage_t detected = session_codepage_detect_auto((const unsigned char *)buffer, (size_t)read_result);
-                    if (detected != SESSION_CODEPAGE_AUTO) {
-                        ctx->active_codepage = detected;
-                        if (detected == SESSION_CODEPAGE_UTF8) {
-                            ctx->cp437_input_enabled = false;
-                            session_send_system_line(ctx, "Auto-detected UTF-8 input. Retro keyboard disabled.");
-                        } else {
-                            char msg[128];
-                            snprintf(msg, sizeof(msg), "Auto-detected keyboard encoding: %s", session_codepage_name(detected));
-                            session_send_system_line(ctx, msg);
-                        }
-                    }
-                }
-            }
         }
 
         for (int idx = 0; idx < read_result; ++idx) {
@@ -1744,6 +1763,7 @@ static void *session_thread(void *arg)
                 session_apply_background_fill(ctx);
                 /* Drop any pending half of a multibyte sequence at line end */
                 ctx->codepage_ctx = (session_codepage_context_t){0};
+                ctx->multibyte_input_length = 0U;
                 const bool composing_draft =
                     ctx->bbs_post_pending || ctx->asciiart_pending;
                 if (ctx->wall_active) {
@@ -1788,11 +1808,23 @@ static void *session_thread(void *arg)
             }
 
             if (ch == '\b' || ch == 0x7f) {
+                if (ctx->codepage_ctx.state != 0 ||
+                    ctx->multibyte_input_length > 0U) {
+                    /* Drop any pending half of a multibyte sequence first. */
+                    ctx->codepage_ctx = (session_codepage_context_t){0};
+                    ctx->multibyte_input_length = 0U;
+                    continue;
+                }
                 ctx->input_history_position = -1;
                 session_scrollback_reset_position(ctx);
                 if (ctx->wall_active && ctx->wall_command_mode) {
                     if (ctx->input_length > 0U) {
-                        ctx->input_length -= 1U;
+                        size_t char_len = session_utf8_prev_char_len(
+                            ctx->input_buffer, ctx->input_length);
+                        if (char_len == 0U || char_len > ctx->input_length) {
+                            char_len = 1U;
+                        }
+                        ctx->input_length -= char_len;
                         ctx->input_buffer[ctx->input_length] = '\0';
                     }
                     session_wall_render(ctx, nullptr);
@@ -1804,10 +1836,6 @@ static void *session_thread(void *arg)
                 } else {
                     session_local_backspace(ctx);
                 }
-                /* Reset multi-byte buffer on backspace */
-                ctx->multibyte_input_length = 0U;
-                /* Drop any pending half of a multibyte sequence on backspace */
-                ctx->codepage_ctx = (session_codepage_context_t){0};
                 continue;
             }
 
@@ -1842,18 +1870,16 @@ static void *session_thread(void *arg)
                 continue;
             }
 
-            char encoded[8];
-            size_t encoded_len = 0U;
-            if (ctx->cp437_input_enabled) {
-                encoded_len = session_codepage_byte_to_utf8(
-                    ctx->active_codepage, &ctx->codepage_ctx, (unsigned char)ch,
-                    encoded, sizeof(encoded));
-                if (encoded_len == 0U) {
-                    encoded[0] = '?';
-                    encoded_len = 1U;
+            char encoded[32];
+            bool pending_multibyte = false;
+            size_t encoded_len = session_decode_input_byte(
+                ctx, (unsigned char)ch, encoded, sizeof(encoded),
+                &pending_multibyte);
+            if (encoded_len == 0U) {
+                if (pending_multibyte) {
+                    continue;
                 }
-            } else {
-                encoded[0] = ch;
+                encoded[0] = '?';
                 encoded_len = 1U;
             }
 
@@ -1906,10 +1932,7 @@ static void *session_thread(void *arg)
                     !ctx->bbs_search_active) {
                     session_bbs_render_editor(ctx, nullptr);
                 } else {
-                    for (size_t echo_idx = 0U; echo_idx < encoded_len;
-                         ++echo_idx) {
-                        session_local_echo_char(ctx, encoded[echo_idx]);
-                    }
+                    session_local_echo_bytes(ctx, encoded, encoded_len);
                 }
             }
         }

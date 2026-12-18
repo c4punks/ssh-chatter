@@ -71,7 +71,9 @@ static void session_refresh_output_encoding(session_ctx_t *ctx)
     }
 
     if (ctx->cp437_override == SESSION_CP437_OVERRIDE_FORCE_ON) {
-        ctx->cp437_input_enabled = true;
+        /* Preserve the caller's keyboard mode (e.g., /iyagi keeps UTF-8 input
+         * while /retro on sets cp437_input_enabled = true explicitly). */
+        ctx->cp437_input_enabled = previous_cp437_input;
     } else if (ctx->cp437_override == SESSION_CP437_OVERRIDE_FORCE_OFF) {
         ctx->cp437_input_enabled = false;
     }
@@ -533,6 +535,11 @@ static void session_apply_saved_preferences(session_ctx_t *ctx)
         ctx->ui_language = previous_language;
     } else if (ctx->ui_language == SESSION_UI_LANGUAGE_COUNT) {
         ctx->ui_language = previous_language;
+    }
+
+    if (ctx->ui_language != previous_language &&
+        ctx->cp437_override == SESSION_CP437_OVERRIDE_NONE) {
+        ctx->active_codepage = session_codepage_for_language(ctx->ui_language);
     }
 
     ctx->cp437_override = previous_cp437_override;

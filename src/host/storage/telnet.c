@@ -733,6 +733,174 @@ static int session_telnet_read_byte(session_ctx_t *ctx, unsigned char *out,
     }
 }
 
+/*
+ * Decode one input byte into UTF-8 across AUTO-detect, retro MBCS/SBCS, and
+ * modern UTF-8 keyboard modes. Sets *pending_out = true and returns 0 when
+ * waiting for the remaining bytes of a multi-byte sequence so callers never
+ * emit spurious '?' characters on lead bytes.
+ */
+static size_t session_decode_input_byte(session_ctx_t *ctx, unsigned char byte,
+                                        char *output, size_t capacity,
+                                        bool *pending_out)
+{
+    if (pending_out != nullptr) {
+        *pending_out = false;
+    }
+    if (ctx == nullptr || output == nullptr || capacity == 0U) {
+        return 0U;
+    }
+
+    /* 1) Streaming AUTO detection: buffer from first non-ASCII byte until
+     * UTF-8 vs East Asian legacy encoding is decided, then replay losslessly. */
+    if (ctx->cp437_input_enabled &&
+        ctx->active_codepage == SESSION_CODEPAGE_AUTO) {
+        if (ctx->multibyte_input_length == 0U && byte < 0x80U) {
+            output[0] = (char)byte;
+            return 1U;
+        }
+        if (ctx->multibyte_input_length < SSH_CHATTER_MULTIBYTE_INPUT_BUFFER_LEN) {
+            ctx->multibyte_input_buffer[ctx->multibyte_input_length++] = byte;
+        }
+
+        bool incomplete = false;
+        session_codepage_t detected = session_codepage_detect_stream(
+            ctx->multibyte_input_buffer, ctx->multibyte_input_length,
+            &incomplete);
+        if (incomplete &&
+            ctx->multibyte_input_length < SSH_CHATTER_MULTIBYTE_INPUT_BUFFER_LEN) {
+            if (pending_out != nullptr) {
+                *pending_out = true;
+            }
+            return 0U;
+        }
+
+        if (detected == SESSION_CODEPAGE_AUTO) {
+            detected = session_codepage_detect_auto(
+                ctx->multibyte_input_buffer, ctx->multibyte_input_length);
+        }
+
+        unsigned char replay[SSH_CHATTER_MULTIBYTE_INPUT_BUFFER_LEN];
+        const size_t replay_len = ctx->multibyte_input_length;
+        memcpy(replay, ctx->multibyte_input_buffer, replay_len);
+        ctx->multibyte_input_length = 0U;
+        ctx->codepage_ctx = (session_codepage_context_t){0};
+
+        ctx->active_codepage = detected;
+        if (detected == SESSION_CODEPAGE_UTF8) {
+            ctx->cp437_input_enabled = false;
+            session_send_system_line(
+                ctx, "Auto-detected UTF-8 input. Retro keyboard disabled.");
+        } else {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Auto-detected keyboard encoding: %s",
+                     session_codepage_name(detected));
+            session_send_system_line(ctx, msg);
+        }
+
+        size_t total = 0U;
+        bool last_pending = false;
+        for (size_t idx = 0U; idx < replay_len && total < capacity; ++idx) {
+            last_pending = false;
+            total += session_decode_input_byte(ctx, replay[idx], output + total,
+                                               capacity - total, &last_pending);
+        }
+        if (total == 0U && last_pending && pending_out != nullptr) {
+            *pending_out = true;
+        }
+        return total;
+    }
+
+    /* 2) Explicit retro codepage (SBCS or East Asian MBCS). */
+    if (ctx->cp437_input_enabled) {
+        size_t encoded_len = session_codepage_byte_to_utf8(
+            ctx->active_codepage, &ctx->codepage_ctx, byte, output, capacity);
+        if (encoded_len == 0U) {
+            if (ctx->codepage_ctx.state != 0) {
+                if (pending_out != nullptr) {
+                    *pending_out = true;
+                }
+                return 0U;
+            }
+            output[0] = '?';
+            return 1U;
+        }
+        return encoded_len;
+    }
+
+    /* 3) Modern UTF-8 keyboard: assemble complete multi-byte glyphs so local
+     * echo sends valid UTF-8 codepoints atomically even with retro output. */
+    if (ctx->multibyte_input_length == 0U) {
+        if (byte < 0x80U) {
+            output[0] = (char)byte;
+            return 1U;
+        }
+        if (byte >= 0xC2U && byte <= 0xF4U) {
+            ctx->multibyte_input_buffer[0] = byte;
+            ctx->multibyte_input_length = 1U;
+            if (pending_out != nullptr) {
+                *pending_out = true;
+            }
+            return 0U;
+        }
+        output[0] = (char)byte;
+        return 1U;
+    }
+
+    const unsigned char lead = ctx->multibyte_input_buffer[0];
+    size_t expected = 2U;
+    unsigned char b1_lo = 0x80U;
+    unsigned char b1_hi = 0xBFU;
+    if (lead >= 0xE0U && lead <= 0xEFU) {
+        expected = 3U;
+        if (lead == 0xE0U) {
+            b1_lo = 0xA0U;
+        } else if (lead == 0xEDU) {
+            b1_hi = 0x9FU;
+        }
+    } else if (lead >= 0xF0U && lead <= 0xF4U) {
+        expected = 4U;
+        if (lead == 0xF0U) {
+            b1_lo = 0x90U;
+        } else if (lead == 0xF4U) {
+            b1_hi = 0x8FU;
+        }
+    }
+
+    const bool cont_ok =
+        (ctx->multibyte_input_length == 1U)
+            ? (byte >= b1_lo && byte <= b1_hi)
+            : (byte >= 0x80U && byte <= 0xBFU);
+    if (cont_ok &&
+        ctx->multibyte_input_length < SSH_CHATTER_MULTIBYTE_INPUT_BUFFER_LEN) {
+        ctx->multibyte_input_buffer[ctx->multibyte_input_length++] = byte;
+        if (ctx->multibyte_input_length < expected) {
+            if (pending_out != nullptr) {
+                *pending_out = true;
+            }
+            return 0U;
+        }
+        const size_t seq_len = ctx->multibyte_input_length;
+        ctx->multibyte_input_length = 0U;
+        if (seq_len > capacity) {
+            output[0] = '?';
+            return 1U;
+        }
+        memcpy(output, ctx->multibyte_input_buffer, seq_len);
+        return seq_len;
+    }
+
+    /* Aborted UTF-8 sequence: substitute '?' and reprocess the new byte. */
+    ctx->multibyte_input_length = 0U;
+    output[0] = '?';
+    if (capacity <= 1U) {
+        return 1U;
+    }
+    bool reprocess_pending = false;
+    size_t rest = session_decode_input_byte(ctx, byte, output + 1U,
+                                            capacity - 1U, &reprocess_pending);
+    return 1U + rest;
+}
+
 static bool session_telnet_collect_line(session_ctx_t *ctx, char *buffer,
                                         size_t length, bool mask_input)
 {
@@ -746,8 +914,6 @@ static bool session_telnet_collect_line(session_ctx_t *ctx, char *buffer,
     size_t glyph_count = 0U;
     unsigned int idle_time_ms = 0U;
     bool idle_warning_sent = false;
-    unsigned char raw_buf[SSH_CHATTER_MESSAGE_LIMIT];
-    size_t raw_len = 0U;
 
     while (!ctx->should_exit) {
         unsigned char byte = 0U;
@@ -800,26 +966,38 @@ static bool session_telnet_collect_line(session_ctx_t *ctx, char *buffer,
             }
             /* Drop any pending half of a multibyte sequence at line end */
             ctx->codepage_ctx = (session_codepage_context_t){0};
+            ctx->multibyte_input_length = 0U;
             break;
         }
 
         if (byte == 0x7FU || byte == '\b') {
+            if (ctx->codepage_ctx.state != 0 ||
+                ctx->multibyte_input_length > 0U) {
+                /* Cancel pending incomplete multi-byte sequence first. */
+                ctx->codepage_ctx = (session_codepage_context_t){0};
+                ctx->multibyte_input_length = 0U;
+                continue;
+            }
             if (glyph_count > 0U) {
                 size_t remove = glyph_sizes[--glyph_count];
+                size_t prev_written = written;
                 if (remove > written) {
                     written = 0U;
                 } else {
                     written -= remove;
                 }
+                int erase_cols = 1;
+                if (!mask_input && prev_written > written) {
+                    erase_cols = session_utf8_char_width(
+                        &buffer[written], prev_written - written);
+                    if (erase_cols <= 0) {
+                        erase_cols = 1;
+                    }
+                }
                 buffer[written] = '\0';
-                session_channel_write(ctx, "\b \b", 3U);
-            }
-            /* Also reset multi-byte buffer on backspace */
-            ctx->multibyte_input_length = 0U;
-            /* Drop any pending half of a multibyte sequence on backspace */
-            ctx->codepage_ctx = (session_codepage_context_t){0};
-            if (raw_len > 0U) {
-                raw_len--;
+                for (int col = 0; col < erase_cols; ++col) {
+                    session_channel_write(ctx, "\b \b", 3U);
+                }
             }
             continue;
         }
@@ -833,39 +1011,15 @@ static bool session_telnet_collect_line(session_ctx_t *ctx, char *buffer,
             continue;
         }
 
-        if (raw_len + 1U < sizeof(raw_buf)) {
-            raw_buf[raw_len++] = byte;
-        }
-
-        if (ctx->cp437_input_enabled && ctx->active_codepage == SESSION_CODEPAGE_AUTO && byte >= 0x80U) {
-            session_codepage_t detected = session_codepage_detect_auto(raw_buf, raw_len);
-            if (detected != SESSION_CODEPAGE_AUTO) {
-                ctx->active_codepage = detected;
-                if (detected == SESSION_CODEPAGE_UTF8) {
-                    ctx->cp437_input_enabled = false;
-                    session_send_system_line(ctx, "Auto-detected UTF-8 input. Retro keyboard disabled.");
-                } else {
-                    char msg[128];
-                    snprintf(msg, sizeof(msg), "Auto-detected keyboard encoding: %s", session_codepage_name(detected));
-                    session_send_system_line(ctx, msg);
-                }
+        char encoded[32];
+        bool pending_multibyte = false;
+        size_t encoded_len = session_decode_input_byte(
+            ctx, byte, encoded, sizeof(encoded), &pending_multibyte);
+        if (encoded_len == 0U) {
+            if (pending_multibyte) {
+                continue;
             }
-        }
-
-        char encoded[8];
-        size_t encoded_len = 0U;
-
-        if (ctx->cp437_input_enabled) {
-            encoded_len = session_codepage_byte_to_utf8(
-                ctx->active_codepage, &ctx->codepage_ctx, byte, encoded,
-                sizeof(encoded));
-            if (encoded_len == 0U) {
-                encoded[0] = '?';
-                encoded_len = 1U;
-            }
-        } else {
-            /* UTF-8 mode - pass through */
-            encoded[0] = (char)byte;
+            encoded[0] = '?';
             encoded_len = 1U;
         }
 
@@ -970,8 +1124,7 @@ static bool session_telnet_prompt_unicode_check(session_ctx_t *ctx)
                "mode by default\n",
                ctx->terminal_type,
                ctx->client_ip[0] != '\0' ? ctx->client_ip : "unknown");
-        session_handle_retro(ctx, "on");
-        session_handle_set_ui_lang(ctx, "en");
+        session_handle_retro(ctx, "on en");
         return session_telnet_login_prompt(ctx);
     }
 
@@ -1020,7 +1173,6 @@ static bool session_telnet_prompt_unicode_check(session_ctx_t *ctx)
         session_handle_retro(ctx, "off");
     } else {
         session_handle_retro(ctx, "on");
-        session_handle_set_ui_lang(ctx, "en");
     }
 
     return session_telnet_login_prompt(ctx);

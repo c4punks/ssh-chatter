@@ -2250,9 +2250,9 @@ static uint8_t session_multilingual_route_room(const session_ctx_t *ctx,
             if (!ctx->cp437_input_enabled) {
                 return CHAT_ROOM_UTF8;
             }
-            if (ctx->active_codepage > SESSION_CODEPAGE_CP437 &&
-                ctx->active_codepage < SESSION_CODEPAGE_AUTO) {
-                return (uint8_t)ctx->active_codepage + 1U;
+            uint8_t room_id = session_codepage_room_id(ctx->active_codepage);
+            if (room_id > CHAT_ROOM_CP437 && room_id <= CHAT_ROOM_MAX_ID) {
+                return room_id;
             }
             return current;
         }

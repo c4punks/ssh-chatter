@@ -217,6 +217,82 @@ TEST(cp437_body_and_control_bytes)
     ftn_message_free(&parsed);
 }
 
+TEST(east_asian_chrs_kludges_decode_to_utf8)
+{
+    /* EUC-KR body and header */
+    {
+        char raw[] =
+            "AREA:KOREA\r\x01MSGID: 6:700/1 1\r\x01" "CHRS: EUC-KR 2\r"
+            "\xC7\xD1\xB1\xDB\rSEEN-BY: 700/1\r";
+        ftn_packed_msg_t packed = {0};
+        packed.body = raw;
+        packed.body_len = strlen(raw);
+        snprintf(packed.from, sizeof(packed.from), "\xB0\xA1\xB3\xAA");
+        ftn_message_t parsed;
+        CHECK(ftn_message_from_packed(&packed, &parsed));
+        CHECK_STR_EQ(parsed.charset, "EUC-KR");
+        CHECK_STR_EQ(parsed.body, "한글");
+        CHECK_STR_EQ(parsed.from, "가나");
+        ftn_message_free(&parsed);
+    }
+    /* CP949 extended UHC (CHRS: UHC 2) */
+    {
+        char raw[] =
+            "AREA:KOREA\r\x01MSGID: 6:700/1 2\r\x01" "CHRS: UHC 2\r"
+            "\x8C\x63\xB9\xE6\xB0\xA2\xC7\xCF\rSEEN-BY: 700/1\r";
+        ftn_packed_msg_t packed = {0};
+        packed.body = raw;
+        packed.body_len = strlen(raw);
+        ftn_message_t parsed;
+        CHECK(ftn_message_from_packed(&packed, &parsed));
+        CHECK_STR_EQ(parsed.charset, "CP949");
+        CHECK_STR_EQ(parsed.body, "똠방각하");
+        ftn_message_free(&parsed);
+    }
+    /* EUC-JP (including SS2 half-width katakana) */
+    {
+        char raw[] =
+            "AREA:JP\r\x01MSGID: 6:730/1 3\r\x01" "CHRS: EUC-JP 2\r"
+            "\xC6\xFC\xCB\xDC\xB8\xEC\x8E\xB1\rSEEN-BY: 730/1\r";
+        ftn_packed_msg_t packed = {0};
+        packed.body = raw;
+        packed.body_len = strlen(raw);
+        ftn_message_t parsed;
+        CHECK(ftn_message_from_packed(&packed, &parsed));
+        CHECK_STR_EQ(parsed.charset, "EUC-JP");
+        CHECK_STR_EQ(parsed.body, "日本語ｱ");
+        ftn_message_free(&parsed);
+    }
+    /* Big5 / CP950 */
+    {
+        char raw[] =
+            "AREA:TW\r\x01MSGID: 6:720/1 4\r\x01" "CHRS: BIG5 2\r"
+            "\xC1\x63\xC5\xE9\xA4\xA4\xA4\xE5\rSEEN-BY: 720/1\r";
+        ftn_packed_msg_t packed = {0};
+        packed.body = raw;
+        packed.body_len = strlen(raw);
+        ftn_message_t parsed;
+        CHECK(ftn_message_from_packed(&packed, &parsed));
+        CHECK_STR_EQ(parsed.charset, "CP950");
+        CHECK_STR_EQ(parsed.body, "繁體中文");
+        ftn_message_free(&parsed);
+    }
+    /* GB18030 4-byte */
+    {
+        char raw[] =
+            "AREA:CN\r\x01MSGID: 6:721/1 5\r\x01" "CHRS: GB18030 2\r"
+            "\x95\x32\x82\x36\xB2\xE2\xCA\xD4\rSEEN-BY: 721/1\r";
+        ftn_packed_msg_t packed = {0};
+        packed.body = raw;
+        packed.body_len = strlen(raw);
+        ftn_message_t parsed;
+        CHECK(ftn_message_from_packed(&packed, &parsed));
+        CHECK_STR_EQ(parsed.charset, "GB18030");
+        CHECK_STR_EQ(parsed.body, "𠀀测试");
+        ftn_message_free(&parsed);
+    }
+}
+
 TEST(netmail_has_no_area)
 {
     char raw[] = "\x01INTL 2:5020/1042 2:5020/1\rhello\r";
@@ -565,6 +641,7 @@ int main(void)
     RUN_TEST(packed_message_round_trip_with_kludges);
     RUN_TEST(point_leaves_seen_by_to_its_boss);
     RUN_TEST(cp437_body_and_control_bytes);
+    RUN_TEST(east_asian_chrs_kludges_decode_to_utf8);
     RUN_TEST(netmail_has_no_area);
     RUN_TEST(zmh_per_zone);
     RUN_TEST(zmh_window_start_and_midnight_wrap);

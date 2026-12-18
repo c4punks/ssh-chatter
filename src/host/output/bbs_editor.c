@@ -1790,6 +1790,29 @@ static void session_set_input_text(session_ctx_t *ctx, const char *text)
     session_redraw_input_line(ctx, true);
 }
 
+static void session_local_echo_bytes(session_ctx_t *ctx, const char *data,
+                                     size_t length)
+{
+    if (ctx == nullptr || data == nullptr || length == 0U ||
+        !session_transport_active(ctx)) {
+        return;
+    }
+
+    /* Bypass output buffering for interactive echo so the glyph appears
+     * immediately and complete multi-byte UTF-8 sequences are converted
+     * atomically by retro output encoders. */
+    bool was_buffering = ctx->output_buffering_enabled;
+    if (was_buffering) {
+        ctx->output_buffering_enabled = false;
+    }
+
+    session_channel_write(ctx, data, length);
+
+    if (was_buffering) {
+        ctx->output_buffering_enabled = true;
+    }
+}
+
 static void session_local_echo_char(session_ctx_t *ctx, char ch)
 {
     if (ctx == nullptr || !session_transport_active(ctx)) {
@@ -1801,18 +1824,7 @@ static void session_local_echo_char(session_ctx_t *ctx, char ch)
         return;
     }
 
-    /* Bypass output buffering for interactive echo so the character
-     * appears immediately on the user's terminal. */
-    bool was_buffering = ctx->output_buffering_enabled;
-    if (was_buffering) {
-        ctx->output_buffering_enabled = false;
-    }
-
-    session_channel_write(ctx, &ch, 1U);
-
-    if (was_buffering) {
-        ctx->output_buffering_enabled = true;
-    }
+    session_local_echo_bytes(ctx, &ch, 1U);
 }
 
 static size_t session_utf8_prev_char_len(const char *buffer, size_t length)
@@ -1850,22 +1862,45 @@ static size_t session_utf8_prev_char_len(const char *buffer, size_t length)
     return 1U;
 }
 
+static bool session_codepoint_is_east_asian_wide(uint32_t cp)
+{
+    return (cp >= 0x1100U && cp <= 0x115FU) ||
+           (cp >= 0x2E80U && cp <= 0x303EU) ||
+           (cp >= 0x3041U && cp <= 0x33FFU) ||
+           (cp >= 0x3400U && cp <= 0x4DBFU) ||
+           (cp >= 0x4E00U && cp <= 0xA4CFU) ||
+           (cp >= 0xA960U && cp <= 0xA97FU) ||
+           (cp >= 0xAC00U && cp <= 0xD7A3U) ||
+           (cp >= 0xF900U && cp <= 0xFAFFU) ||
+           (cp >= 0xFE10U && cp <= 0xFE6FU) ||
+           (cp >= 0xFF01U && cp <= 0xFF60U) ||
+           (cp >= 0xFFE0U && cp <= 0xFFE6U) ||
+           (cp >= 0x20000U && cp <= 0x3FFFFU);
+}
+
 static int session_utf8_char_width(const char *bytes, size_t length)
 {
     if (bytes == nullptr || length == 0U) {
         return 0;
     }
 
-    mbstate_t state;
-    memset(&state, 0, sizeof(state));
-
-    wchar_t wc;
-    const size_t result = mbrtowc(&wc, bytes, length, &state);
-    if (result == (size_t)-1 || result == (size_t)-2) {
+    uint32_t codepoint = 0U;
+    size_t consumed = session_utf8_decode_codepoint(
+        (const unsigned char *)bytes, length, &codepoint);
+    if (consumed == 0U) {
+        return 1;
+    }
+    if (codepoint < 0x80U) {
         return 1;
     }
 
-    const int width = wcwidth(wc);
+    /* Check East Asian wide ranges directly so backspace width remains 2
+     * even when the server runs under a C/POSIX locale without UTF-8 LC_CTYPE. */
+    if (session_codepoint_is_east_asian_wide(codepoint)) {
+        return 2;
+    }
+
+    const int width = wcwidth((wchar_t)codepoint);
     if (width < 0) {
         return 1;
     }

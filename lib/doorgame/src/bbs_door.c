@@ -85,6 +85,9 @@ typedef struct host_door_runner {
     size_t detect_length;
     bool encoding_decided;
     int detected_encoding; /* see DOOR_ENC_* below */
+    /* Incomplete trailing multi-byte sequence carried across PTY reads. */
+    unsigned char pending_byte;
+    bool has_pending_byte;
 } host_door_runner_t;
 
 enum {
@@ -140,20 +143,45 @@ static int door_enc_score_utf8(const unsigned char *data, size_t len,
         }
         all_ascii = false;
         size_t need = 0U;
-        if ((ch & 0xE0U) == 0xC0U) {
+        unsigned char b1_lo = 0x80U;
+        unsigned char b1_hi = 0xBFU;
+        if (ch >= 0xC2U && ch <= 0xDFU) {
             need = 1U;
-        } else if ((ch & 0xF0U) == 0xE0U) {
+        } else if (ch >= 0xE0U && ch <= 0xEFU) {
             need = 2U;
-        } else if ((ch & 0xF8U) == 0xF0U) {
+            if (ch == 0xE0U) {
+                b1_lo = 0xA0U;
+            } else if (ch == 0xEDU) {
+                b1_hi = 0x9FU;
+            }
+        } else if (ch >= 0xF0U && ch <= 0xF4U) {
             need = 3U;
+            if (ch == 0xF0U) {
+                b1_lo = 0x90U;
+            } else if (ch == 0xF4U) {
+                b1_hi = 0x8FU;
+            }
         } else {
             return -1;
         }
         if (idx + need >= len) {
-            /* Truncated tail — let it slide; will check next round. */
+            /* Validate any partial continuation bytes before letting the
+             * truncated tail slide to the next read. */
+            if (idx + 1U < len &&
+                (data[idx + 1U] < b1_lo || data[idx + 1U] > b1_hi)) {
+                return -1;
+            }
+            for (size_t k = 2U; idx + k < len; ++k) {
+                if (!door_enc_byte_is_utf8_continuation(data[idx + k])) {
+                    return -1;
+                }
+            }
             break;
         }
-        for (size_t k = 1U; k <= need; ++k) {
+        if (data[idx + 1U] < b1_lo || data[idx + 1U] > b1_hi) {
+            return -1;
+        }
+        for (size_t k = 2U; k <= need; ++k) {
             if (!door_enc_byte_is_utf8_continuation(data[idx + k])) {
                 return -1;
             }
@@ -289,27 +317,45 @@ static int door_enc_decide(const unsigned char *data, size_t len)
     return DOOR_ENC_CP437;
 }
 
-static const char *door_enc_iconv_label(int encoding)
+static iconv_t door_enc_open_iconv(int encoding)
 {
+    static const char *const kCp949Names[] = {"CP949", "UHC", "MSCP949",
+                                              "EUC-KR"};
+    static const char *const kJohabNames[] = {"JOHAB", "CP1361"};
+    static const char *const kCp437Names[] = {"CP437", "IBM437"};
+    const char *const *names = nullptr;
+    size_t count = 0U;
+
     switch (encoding) {
-        case DOOR_ENC_CP949:
-            return "CP949";
-        case DOOR_ENC_JOHAB:
-            return "JOHAB";
-        case DOOR_ENC_UTF8:
-            return "UTF-8";
-        case DOOR_ENC_CP437:
-            return "CP437";
-        default:
-            return nullptr;
+    case DOOR_ENC_CP949:
+        names = kCp949Names;
+        count = sizeof(kCp949Names) / sizeof(kCp949Names[0]);
+        break;
+    case DOOR_ENC_JOHAB:
+        names = kJohabNames;
+        count = sizeof(kJohabNames) / sizeof(kJohabNames[0]);
+        break;
+    case DOOR_ENC_CP437:
+        names = kCp437Names;
+        count = sizeof(kCp437Names) / sizeof(kCp437Names[0]);
+        break;
+    default:
+        return (iconv_t)-1;
     }
+
+    for (size_t idx = 0U; idx < count; ++idx) {
+        iconv_t cd = iconv_open("UTF-8", names[idx]);
+        if (cd != (iconv_t)-1) {
+            return cd;
+        }
+    }
+    return (iconv_t)-1;
 }
 
 /* Convert `len` bytes of `src` from runner->detected_encoding into UTF-8 and
  * write to the SSH session via session_channel_write. Falls back to
- * passthrough on conversion failure. The function is best-effort: it never
- * returns an error to the caller, since the alternative is to drop the
- * door's output. */
+ * passthrough on conversion failure. Preserves any trailing incomplete DBCS
+ * lead byte in runner->pending_byte across PTY read boundaries. */
 static void door_emit_converted(doorgame_session_t *s,
                                 const doorgame_session_ops_t *sops,
                                 host_door_runner_t *runner,
@@ -326,31 +372,42 @@ static void door_emit_converted(doorgame_session_t *s,
         return;
     }
 
-    const char *label = door_enc_iconv_label(runner->detected_encoding);
-    if (label == nullptr) {
-        (void)sops->write_all(s, src, len);
-        return;
-    }
-
-    iconv_t cd = iconv_open("UTF-8", label);
+    iconv_t cd = door_enc_open_iconv(runner->detected_encoding);
     if (cd == (iconv_t)-1) {
         (void)sops->write_all(s, src, len);
         return;
     }
 
+    unsigned char *combined = nullptr;
+    const unsigned char *in_base = (const unsigned char *)src;
+    size_t total_len = len;
+    if (runner->has_pending_byte) {
+        combined = (unsigned char *)sops->gc_malloc(len + 1U);
+        if (combined != nullptr) {
+            combined[0] = runner->pending_byte;
+            memcpy(combined + 1U, src, len);
+            in_base = combined;
+            total_len = len + 1U;
+            runner->has_pending_byte = false;
+        }
+    }
+
     /* Output buffer roughly 4× input — Korean glyphs occupy 3 bytes in
      * UTF-8 so 2× CP949 → 3× UTF-8 worst case; ANSI pass-through is 1×.
      * Round up generously. */
-    size_t out_capacity = len * 4U + 64U;
+    size_t out_capacity = total_len * 4U + 64U;
     char *out_buffer = (char *)sops->gc_malloc(out_capacity);
     if (out_buffer == nullptr) {
+        if (combined != nullptr) {
+            sops->gc_free(combined);
+        }
         iconv_close(cd);
         sops->write(s, src, len);
         return;
     }
 
-    char *in_ptr = (char *)src; /* iconv signature requires non-const */
-    size_t in_left = len;
+    char *in_ptr = (char *)in_base; /* iconv signature requires non-const */
+    size_t in_left = total_len;
     char *out_ptr = out_buffer;
     size_t out_left = out_capacity;
 
@@ -370,6 +427,12 @@ static void door_emit_converted(doorgame_session_t *s,
                 out_left = new_capacity - produced;
                 out_capacity = new_capacity;
                 continue;
+            }
+            if (errno == EINVAL && in_left == 1U) {
+                /* Split DBCS lead byte at end of chunk: hold until next read. */
+                runner->pending_byte = (unsigned char)in_ptr[0];
+                runner->has_pending_byte = true;
+                break;
             }
             if (errno == EILSEQ || errno == EINVAL) {
                 /* Skip the offending byte, emit a replacement, continue. */
@@ -395,6 +458,9 @@ static void door_emit_converted(doorgame_session_t *s,
         (void)sops->write_all(s, out_buffer, produced);
     }
     sops->gc_free(out_buffer);
+    if (combined != nullptr) {
+        sops->gc_free(combined);
+    }
     iconv_close(cd);
 }
 

@@ -412,6 +412,259 @@ TEST(update_command_migrates_records_and_requests_restart)
     free_host(host);
 }
 
+/* Capture raw bytes written by session_channel_write / session_send_line /
+ * session_local_echo_bytes over a real socketpair. */
+static size_t capture_session_write(session_ctx_t *ctx,
+                                    void (*fn)(session_ctx_t *, const void *),
+                                    const void *arg, unsigned char *output,
+                                    size_t cap)
+{
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+        return 0U;
+    }
+    command_output_reader_t reader = {
+        .fd = fds[0], .output = (char *)output, .cap = cap, .used = 0U};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, command_output_drain, &reader) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return 0U;
+    }
+    ctx->transport_kind = SESSION_TRANSPORT_TELNET;
+    ctx->telnet_fd = fds[1];
+    fn(ctx, arg);
+    close(fds[1]);
+    pthread_join(thread, NULL);
+    close(fds[0]);
+    if (reader.used < cap) {
+        output[reader.used] = '\0';
+    }
+    return reader.used;
+}
+
+static void emit_chat_line(session_ctx_t *ctx, const void *arg)
+{
+    session_send_line(ctx, (const char *)arg);
+}
+
+static void emit_raw_channel(session_ctx_t *ctx, const void *arg)
+{
+    const char *text = (const char *)arg;
+    session_channel_write(ctx, text, strlen(text));
+}
+
+static void emit_echo_bytes(session_ctx_t *ctx, const void *arg)
+{
+    const char *text = (const char *)arg;
+    session_local_echo_bytes(ctx, text, strlen(text));
+}
+
+TEST(retro_korean_and_asian_output_encodes_chat_and_preserves_prefix)
+{
+    host_t *host = new_host();
+    CHECK(host != NULL);
+    session_ctx_t ctx = new_session(host);
+    char out[4096];
+
+    /* /retro on ko must disable hybrid bypass so chat lines render in CP949. */
+    CHECK(command_output(&ctx, "/retro on ko", out, sizeof(out)));
+    CHECK_EQ(ctx.active_codepage, SESSION_CODEPAGE_CP949);
+    CHECK(ctx.prefer_cp437_output);
+    CHECK(ctx.cp437_input_enabled);
+    CHECK(!ctx.hybrid_output_mode);
+
+    unsigned char wire[4096];
+    size_t wire_len = capture_session_write(&ctx, emit_chat_line,
+                                            "한글 똠방각하 ↳ 테스트", wire,
+                                            sizeof(wire));
+    CHECK(wire_len > 0U);
+    /* Expected CP949 bytes: "한글" = C7 D1 B1 DB, "똠" = 8C 63, "↳" -> "->" */
+    const unsigned char cp949_hangeul[] = {0xC7, 0xD1, 0xB1, 0xDB};
+    const unsigned char cp949_ttom[] = {0x8C, 0x63};
+    bool found_hangeul = false;
+    bool found_ttom = false;
+    for (size_t idx = 0U; idx + sizeof(cp949_hangeul) <= wire_len; ++idx) {
+        if (memcmp(wire + idx, cp949_hangeul, sizeof(cp949_hangeul)) == 0) {
+            found_hangeul = true;
+        }
+    }
+    for (size_t idx = 0U; idx + sizeof(cp949_ttom) <= wire_len; ++idx) {
+        if (memcmp(wire + idx, cp949_ttom, sizeof(cp949_ttom)) == 0) {
+            found_ttom = true;
+        }
+    }
+    CHECK(found_hangeul);
+    CHECK(found_ttom);
+    CHECK(strstr((const char *)wire, "->") != NULL);
+    /* Must NOT leak raw UTF-8 bytes of "한" (ED 95 9C). */
+    const unsigned char utf8_han[] = {0xED, 0x95, 0x9C};
+    bool leaked_utf8 = false;
+    for (size_t idx = 0U; idx + sizeof(utf8_han) <= wire_len; ++idx) {
+        if (memcmp(wire + idx, utf8_han, sizeof(utf8_han)) == 0) {
+            leaked_utf8 = true;
+        }
+    }
+    CHECK(!leaked_utf8);
+
+    /* Regression: unmappable emoji must NOT overwrite offset 0 of output buffer. */
+    ctx.output_kind = SESSION_OUTPUT_KIND_SYSTEM;
+    wire_len = capture_session_write(&ctx, emit_raw_channel, "한글 🚀 끝",
+                                     wire, sizeof(wire));
+    CHECK(wire_len >= 4U);
+    CHECK_MEM_EQ(wire, cp949_hangeul, sizeof(cp949_hangeul));
+
+    /* Interactive local echo of UTF-8 "가" writes valid CP949 B0 A1 (not "???"). */
+    wire_len = capture_session_write(&ctx, emit_echo_bytes, "\xEA\xB0\x80",
+                                     wire, sizeof(wire));
+    const unsigned char cp949_ga[] = {0xB0, 0xA1};
+    CHECK_EQ(wire_len, sizeof(cp949_ga));
+    CHECK_MEM_EQ(wire, cp949_ga, sizeof(cp949_ga));
+
+    /* Explicit East Asian codepages via /retro on <codepage>. */
+    CHECK(command_output(&ctx, "/retro on euc-kr", out, sizeof(out)));
+    CHECK_EQ(ctx.active_codepage, SESSION_CODEPAGE_EUC_KR);
+    CHECK_EQ(ctx.ui_language, SESSION_UI_LANGUAGE_KO);
+
+    CHECK(command_output(&ctx, "/retro on euc-jp", out, sizeof(out)));
+    CHECK_EQ(ctx.active_codepage, SESSION_CODEPAGE_EUC_JP);
+    CHECK_EQ(ctx.ui_language, SESSION_UI_LANGUAGE_JP);
+    wire_len = capture_session_write(&ctx, emit_raw_channel, "日本語", wire,
+                                     sizeof(wire));
+    const unsigned char eucjp_nihongo[] = {0xC6, 0xFC, 0xCB, 0xDC, 0xB8, 0xEC};
+    CHECK_EQ(wire_len, sizeof(eucjp_nihongo));
+    CHECK_MEM_EQ(wire, eucjp_nihongo, sizeof(eucjp_nihongo));
+
+    CHECK(command_output(&ctx, "/retro on big5", out, sizeof(out)));
+    CHECK_EQ(ctx.active_codepage, SESSION_CODEPAGE_CP950);
+    CHECK_EQ(ctx.ui_language, SESSION_UI_LANGUAGE_ZH);
+    wire_len = capture_session_write(&ctx, emit_raw_channel, "繁體中文", wire,
+                                     sizeof(wire));
+    const unsigned char big5_trad[] = {0xC1, 0x63, 0xC5, 0xE9,
+                                       0xA4, 0xA4, 0xA4, 0xE5};
+    CHECK_EQ(wire_len, sizeof(big5_trad));
+    CHECK_MEM_EQ(wire, big5_trad, sizeof(big5_trad));
+
+    /* /iyagi on preserves UTF-8 keyboard (must not be clobbered by refresh). */
+    CHECK(command_output(&ctx, "/iyagi on", out, sizeof(out)));
+    CHECK(!ctx.cp437_input_enabled);
+    CHECK(ctx.hybrid_output_mode);
+    CHECK_EQ(ctx.cp437_output_scope, SESSION_CP437_SCOPE_SYSTEM_ONLY);
+    CHECK_EQ(ctx.active_codepage, SESSION_CODEPAGE_CP949);
+    CHECK(command_output(&ctx, "/iyagi status", out, sizeof(out)));
+    CHECK(strstr(out, "IYAGI profile: enabled") != NULL);
+
+    /* New East Asian encodings route safely into existing room slots. */
+    ctx.multilingual_route_enabled = true;
+    ctx.cp437_input_enabled = true;
+    chat_history_entry_t stored = {0};
+    ctx.active_codepage = SESSION_CODEPAGE_EUC_KR;
+    CHECK(host_history_record_user(host, &ctx, "안녕하세요", false, &stored));
+    CHECK_EQ(stored.room_id, (uint8_t)SESSION_CODEPAGE_CP949 + 1U);
+    ctx.active_codepage = SESSION_CODEPAGE_EUC_JP;
+    CHECK(host_history_record_user(host, &ctx, "こんにちは", false, &stored));
+    CHECK_EQ(stored.room_id, (uint8_t)SESSION_CODEPAGE_CP932 + 1U);
+    ctx.active_codepage = SESSION_CODEPAGE_CP950;
+    CHECK(host_history_record_user(host, &ctx, "繁體中文", false, &stored));
+    CHECK_EQ(stored.room_id, (uint8_t)SESSION_CODEPAGE_CP936 + 1U);
+
+    free_host(host);
+}
+
+TEST(session_input_decoder_handles_mbcs_without_spurious_qmark_and_stream_auto)
+{
+    host_t *host = new_host();
+    CHECK(host != NULL);
+    session_ctx_t ctx = new_session(host);
+
+    /* Regression: CP949 lead bytes must set pending=true without emitting '?'. */
+    ctx.cp437_input_enabled = true;
+    ctx.active_codepage = SESSION_CODEPAGE_CP949;
+    const unsigned char cp949_in[] = {0xC7, 0xD1, 0xB1, 0xDB, ' ',
+                                      0x8C, 0x63, 0xB9, 0xE6};
+    char assembled[128] = {0};
+    size_t used = 0U;
+    for (size_t idx = 0U; idx < sizeof(cp949_in); ++idx) {
+        char chunk[32];
+        bool pending = false;
+        size_t n = session_decode_input_byte(&ctx, cp949_in[idx], chunk,
+                                             sizeof(chunk), &pending);
+        if (n == 0U) {
+            CHECK(pending);
+            continue;
+        }
+        memcpy(assembled + used, chunk, n);
+        used += n;
+    }
+    assembled[used] = '\0';
+    CHECK_STR_EQ(assembled, "한글 똠방");
+
+    /* Modern UTF-8 keyboard assembles full 3-byte glyph atomically. */
+    ctx.cp437_input_enabled = false;
+    ctx.multibyte_input_length = 0U;
+    const unsigned char utf8_ga[] = {0xEA, 0xB0, 0x80};
+    bool pending = false;
+    char out[32];
+    CHECK_EQ(session_decode_input_byte(&ctx, utf8_ga[0], out, sizeof(out),
+                                       &pending),
+             0U);
+    CHECK(pending);
+    CHECK_EQ(session_decode_input_byte(&ctx, utf8_ga[1], out, sizeof(out),
+                                       &pending),
+             0U);
+    CHECK(pending);
+    size_t got = session_decode_input_byte(&ctx, utf8_ga[2], out, sizeof(out),
+                                           &pending);
+    CHECK_EQ(got, 3U);
+    CHECK(!pending);
+    CHECK_MEM_EQ(out, utf8_ga, 3U);
+
+    /* Streaming AUTO detection over 1-byte-at-a-time input (Telnet model). */
+#ifndef SSH_CHATTER_HAVE_UCHARDET
+    int fds[2];
+    CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+    ctx.transport_kind = SESSION_TRANSPORT_TELNET;
+    ctx.telnet_fd = fds[1];
+    ctx.cp437_input_enabled = true;
+    ctx.active_codepage = SESSION_CODEPAGE_AUTO;
+    ctx.codepage_ctx = (session_codepage_context_t){0};
+    ctx.multibyte_input_length = 0U;
+
+    /* Feed "한글\r" in CP949 with a backspace removing "글" and retyping "가". */
+    const unsigned char telnet_stream[] = {0xC7, 0xD1, 0xB1, 0xDB, 0x7F,
+                                           0xB0, 0xA1, '\r'};
+    CHECK_EQ(write(fds[0], telnet_stream, sizeof(telnet_stream)),
+             (ssize_t)sizeof(telnet_stream));
+    shutdown(fds[0], SHUT_WR);
+
+    char collected[128] = {0};
+    CHECK(session_telnet_collect_line(&ctx, collected, sizeof(collected),
+                                      false));
+    CHECK_EQ(ctx.active_codepage, SESSION_CODEPAGE_CP949);
+    CHECK_STR_EQ(collected, "한가");
+
+    /* Verify wide CJK backspace emitted two "\b \b" sequences (6 bytes). */
+    close(fds[1]);
+    char echo_buf[4096] = {0};
+    size_t echo_used = 0U;
+    while (echo_used + 1U < sizeof(echo_buf)) {
+        ssize_t echo_n = read(fds[0], echo_buf + echo_used,
+                              sizeof(echo_buf) - echo_used - 1U);
+        if (echo_n <= 0) {
+            break;
+        }
+        echo_used += (size_t)echo_n;
+    }
+    echo_buf[echo_used] = '\0';
+    CHECK(echo_used > 0U);
+    CHECK(strstr(echo_buf, "\b \b\b \b") != NULL);
+
+    close(fds[0]);
+#endif
+
+    free_host(host);
+}
+
 static void remove_tree(const char *directory)
 {
     DIR *handle = opendir(directory);
@@ -450,6 +703,8 @@ int main(void)
     RUN_TEST(unread_mentions_include_replies_and_private_messages);
     RUN_TEST(detailed_help_is_localized_and_searchable);
     RUN_TEST(update_command_migrates_records_and_requests_restart);
+    RUN_TEST(retro_korean_and_asian_output_encodes_chat_and_preserves_prefix);
+    RUN_TEST(session_input_decoder_handles_mbcs_without_spurious_qmark_and_stream_auto);
     remove_tree(g_dir);
     return TEST_REPORT();
 }

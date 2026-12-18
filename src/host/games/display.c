@@ -1089,8 +1089,15 @@ static void session_handle_set_ui_lang(session_ctx_t *ctx,
         return;
     }
 
+    const session_ui_language_t previous_language = ctx->ui_language;
     ctx->ui_language = language;
     ctx->unicode_all_mode = false;
+    if (ctx->active_codepage ==
+            session_codepage_for_language(previous_language) ||
+        ctx->active_codepage == SESSION_CODEPAGE_UTF8) {
+        ctx->active_codepage = session_codepage_for_language(language);
+        ctx->codepage_ctx = (session_codepage_context_t){0};
+    }
     const session_ui_locale_t *updated_locale = session_ui_get_locale(ctx);
     const char *language_name =
         session_ui_language_name(language, ctx->ui_language);

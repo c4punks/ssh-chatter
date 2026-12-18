@@ -20,13 +20,29 @@ static bool sshc_chardet_validate_utf8(const unsigned char *data,
             continue;
         }
 
+        /* Strict RFC 3629 validation: reject overlongs (0xC0/0xC1, 0xE0 80..9F,
+         * 0xF0 80..8F), UTF-16 surrogates (0xED A0..BF), and > U+10FFFF so
+         * CP949/EUC-KR syllables (e.g. 0xC0 0xAF '유', 0xC1 0xA4 '정') are not
+         * misclassified as UTF-8. */
         size_t need = 0U;
-        if ((lead & 0xE0U) == 0xC0U) {
+        unsigned char b1_lo = 0x80U;
+        unsigned char b1_hi = 0xBFU;
+        if (lead >= 0xC2U && lead <= 0xDFU) {
             need = 1U;
-        } else if ((lead & 0xF0U) == 0xE0U) {
+        } else if (lead >= 0xE0U && lead <= 0xEFU) {
             need = 2U;
-        } else if ((lead & 0xF8U) == 0xF0U) {
+            if (lead == 0xE0U) {
+                b1_lo = 0xA0U;
+            } else if (lead == 0xEDU) {
+                b1_hi = 0x9FU;
+            }
+        } else if (lead >= 0xF0U && lead <= 0xF4U) {
             need = 3U;
+            if (lead == 0xF0U) {
+                b1_lo = 0x90U;
+            } else if (lead == 0xF4U) {
+                b1_hi = 0x8FU;
+            }
         } else {
             return false;
         }
@@ -35,7 +51,10 @@ static bool sshc_chardet_validate_utf8(const unsigned char *data,
             return false;
         }
 
-        for (size_t j = 1U; j <= need; ++j) {
+        if (data[idx + 1U] < b1_lo || data[idx + 1U] > b1_hi) {
+            return false;
+        }
+        for (size_t j = 2U; j <= need; ++j) {
             if ((data[idx + j] & 0xC0U) != 0x80U) {
                 return false;
             }
