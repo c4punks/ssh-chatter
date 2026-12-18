@@ -1227,8 +1227,6 @@ static bool session_transport_active(const session_ctx_t *ctx);
 static void session_transport_request_close(session_ctx_t *ctx);
 void session_channel_write(session_ctx_t *ctx, const void *data,
                                   size_t length);
-static bool session_channel_write_cp437(session_ctx_t *ctx, const char *data,
-                                        size_t length);
 static bool session_channel_write_utf16(session_ctx_t *ctx, const char *data,
                                         size_t length);
 static bool session_channel_write_utf16_segment(session_ctx_t *ctx,
@@ -1298,7 +1296,10 @@ static bool session_bbs_should_defer_breaking(session_ctx_t *ctx,
 static void session_render_prompt(session_ctx_t *ctx, bool include_separator);
 static void session_refresh_input_line(session_ctx_t *ctx);
 static void session_set_input_text(session_ctx_t *ctx, const char *text);
+static void session_local_echo_bytes(session_ctx_t *ctx, const char *data,
+                                     size_t length);
 static void session_local_echo_char(session_ctx_t *ctx, char ch);
+static int session_utf8_char_width(const char *bytes, size_t length);
 static void session_local_backspace(session_ctx_t *ctx);
 static void session_clear_input(session_ctx_t *ctx);
 static void session_clear_input_without_prompt(session_ctx_t *ctx);

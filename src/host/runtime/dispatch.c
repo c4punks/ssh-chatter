@@ -1729,8 +1729,10 @@ static void session_reset_for_retry(session_ctx_t *ctx)
     ctx->prefer_cp437_output = false;
     ctx->cp437_output_scope = SESSION_CP437_SCOPE_ALL;
     ctx->output_kind = SESSION_OUTPUT_KIND_SYSTEM;
+    ctx->hybrid_output_mode = false;
     ctx->cp437_override = SESSION_CP437_OVERRIDE_NONE;
     ctx->cp437_input_enabled = false;
+    ctx->codepage_ctx = (session_codepage_context_t){0};
     session_asciiart_reset(ctx);
     ctx->asciiart_has_cooldown = false;
     ctx->last_asciiart_post.tv_sec = 0;

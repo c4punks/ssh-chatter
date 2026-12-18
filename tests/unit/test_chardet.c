@@ -39,6 +39,14 @@ TEST(invalid_utf8_is_not_preferred)
     CHECK(!prefers("\xE3\x81"));             /* truncated 3-byte */
     CHECK(!prefers("\xC3\x28"));             /* bad continuation */
     CHECK(!prefers("\xFF\xFE"));             /* never valid lead bytes */
+    /* Regression: CP949/EUC-KR syllables starting with 0xC0/0xC1 ("유정",
+     * "은을음") are illegal overlong UTF-8 and must NOT be classified as UTF-8. */
+    CHECK(!prefers("\xC0\xAF\xC1\xA4"));
+    CHECK(!prefers("\xC0\xBA\xC0\xBB\xC0\xBD"));
+    CHECK(!prefers("\xE0\x80\xAF"));         /* overlong 3-byte UTF-8 */
+    CHECK(!prefers("\xED\xA0\x80"));         /* UTF-16 surrogate */
+    CHECK(!prefers("\xF0\x80\x80\xAF"));     /* overlong 4-byte UTF-8 */
+    CHECK(!prefers("\xF4\x90\x80\x80"));     /* > U+10FFFF */
 }
 
 TEST(length_limits_the_scan)

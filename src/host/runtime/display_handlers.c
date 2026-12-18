@@ -89,6 +89,8 @@ void session_handle_iyagi(session_ctx_t *ctx, const char *arguments)
         ctx->cp437_input_enabled = false;
         ctx->hybrid_output_mode = true;
         ctx->active_codepage = SESSION_CODEPAGE_CP949;
+        ctx->codepage_ctx = (session_codepage_context_t){0};
+        ctx->multibyte_input_length = 0U;
         ctx->ui_language = SESSION_UI_LANGUAGE_KO;
         if (ctx->owner != nullptr) {
             host_store_ui_language(ctx->owner, ctx);
@@ -104,6 +106,8 @@ void session_handle_iyagi(session_ctx_t *ctx, const char *arguments)
         ctx->cp437_override = SESSION_CP437_OVERRIDE_NONE;
         ctx->cp437_input_enabled = false;
         ctx->hybrid_output_mode = false;
+        ctx->codepage_ctx = (session_codepage_context_t){0};
+        ctx->multibyte_input_length = 0U;
         session_refresh_output_encoding(ctx);
         session_send_system_line(ctx, "IYAGI mode disabled.");
         return;
@@ -485,9 +489,11 @@ static void session_handle_palette(session_ctx_t *ctx, const char *arguments)
 void session_handle_retro(session_ctx_t *ctx, const char *arguments)
 {
     static const char *kUsage =
-        "Usage: /retro <on [ko|en|jp|zh|ru|de|fr|pl] [system|chat|all]|off|"
-        "auto|status|keyboard <on|off|status|cp437|cp949|cp932|cp936|cp1251|"
-        "cp850|cp852>|ui <system|chat|all|status>>";
+        "Usage: /retro <on [ko|en|jp|zh|ru|de|fr|pl|cp949|euc-kr|johab|cp932|"
+        "euc-jp|cp936|gb18030|cp950|big5|cp437|cp1251|cp850|cp852] "
+        "[system|chat|all]|off|auto|status|keyboard <on|off|status|auto|cp437|"
+        "cp949|euc-kr|johab|cp932|euc-jp|cp936|gb18030|cp950|big5|cp1251|cp850|"
+        "cp852>|ui <system|chat|all|status|hybrid|utf8|jp>>";
 
     if (ctx == nullptr) {
         return;
@@ -546,9 +552,11 @@ void session_handle_retro(session_ctx_t *ctx, const char *arguments)
                  ctx->hybrid_output_mode ? "enabled" : "disabled");
         session_send_system_line(ctx, message);
         session_send_system_line(
-            ctx, "Toggle with /retro on [lang], /retro off, or /retro auto.");
+            ctx, "Toggle with /retro on [lang|codepage], /retro off, or /retro auto.");
         session_send_system_line(
-            ctx, "Supported languages: ko, en, jp, zh, ru, de, fr, pl.");
+            ctx, "Supported languages: ko, en, jp, zh, ru, de, fr, pl; "
+                 "codepages: cp949, euc-kr, johab, cp932, euc-jp, cp936, "
+                 "gb18030, cp950 (big5), cp437, cp1251, cp850, cp852, auto.");
         if (ctx->cp437_override == SESSION_CP437_OVERRIDE_NONE) {
             session_send_system_line(
                 ctx, "Hybrid retro/Unicode auto-conversion is active for all "
@@ -565,32 +573,7 @@ void session_handle_retro(session_ctx_t *ctx, const char *arguments)
         }
 
         session_codepage_t requested_codepage = ctx->active_codepage;
-        bool has_codepage = false;
-        if (strcasecmp(arg, "cp437") == 0) {
-            requested_codepage = SESSION_CODEPAGE_CP437;
-            has_codepage = true;
-        } else if (strcasecmp(arg, "cp949") == 0) {
-            requested_codepage = SESSION_CODEPAGE_CP949;
-            has_codepage = true;
-        } else if (strcasecmp(arg, "cp932") == 0) {
-            requested_codepage = SESSION_CODEPAGE_CP932;
-            has_codepage = true;
-        } else if (strcasecmp(arg, "cp936") == 0) {
-            requested_codepage = SESSION_CODEPAGE_CP936;
-            has_codepage = true;
-        } else if (strcasecmp(arg, "cp1251") == 0) {
-            requested_codepage = SESSION_CODEPAGE_CP1251;
-            has_codepage = true;
-        } else if (strcasecmp(arg, "cp850") == 0) {
-            requested_codepage = SESSION_CODEPAGE_CP850;
-            has_codepage = true;
-        } else if (strcasecmp(arg, "cp852") == 0) {
-            requested_codepage = SESSION_CODEPAGE_CP852;
-            has_codepage = true;
-        } else if (strcasecmp(arg, "auto") == 0) {
-            requested_codepage = SESSION_CODEPAGE_AUTO;
-            has_codepage = true;
-        }
+        bool has_codepage = session_codepage_from_name(arg, &requested_codepage);
 
         if (*arg == '\0' || strcasecmp(arg, "status") == 0) {
             char status[SSH_CHATTER_MESSAGE_LIMIT];
@@ -605,6 +588,8 @@ void session_handle_retro(session_ctx_t *ctx, const char *arguments)
 
         if (strcasecmp(arg, "on") == 0) {
             ctx->cp437_input_enabled = true;
+            ctx->codepage_ctx = (session_codepage_context_t){0};
+            ctx->multibyte_input_length = 0U;
             char status[SSH_CHATTER_MESSAGE_LIMIT];
             snprintf(status, sizeof(status),
                      "Retro keyboard enabled (%s input).",
@@ -616,12 +601,22 @@ void session_handle_retro(session_ctx_t *ctx, const char *arguments)
 
         if (strcasecmp(arg, "off") == 0) {
             ctx->cp437_input_enabled = false;
+            ctx->codepage_ctx = (session_codepage_context_t){0};
+            ctx->multibyte_input_length = 0U;
             session_send_system_line(
                 ctx, "Retro keyboard disabled (modern UTF-8 input).");
             return;
         }
 
         if (has_codepage) {
+            ctx->codepage_ctx = (session_codepage_context_t){0};
+            ctx->multibyte_input_length = 0U;
+            if (requested_codepage == SESSION_CODEPAGE_UTF8) {
+                ctx->cp437_input_enabled = false;
+                session_send_system_line(
+                    ctx, "Retro keyboard disabled (UTF-8 input).");
+                return;
+            }
             ctx->active_codepage = requested_codepage;
             ctx->cp437_input_enabled = true;
             char status[SSH_CHATTER_MESSAGE_LIMIT];
@@ -633,8 +628,9 @@ void session_handle_retro(session_ctx_t *ctx, const char *arguments)
         }
 
         session_send_system_line(
-            ctx, "Usage: /retro keyboard <on|off|status|cp437|cp949|cp932|"
-                 "cp936|cp1251|cp850|cp852>");
+            ctx, "Usage: /retro keyboard <on|off|status|auto|cp437|cp949|"
+                 "euc-kr|johab|cp932|euc-jp|cp936|gb18030|cp950|big5|cp1251|"
+                 "cp850|cp852>");
         return;
     }
 
@@ -695,57 +691,80 @@ void session_handle_retro(session_ctx_t *ctx, const char *arguments)
         return;
     }
 
-    // Handle "on" with optional language parameter
-    if (strncasecmp(working, "on", 2) == 0) {
+    // Handle "on" with optional language/codepage and scope parameters
+    if (strncasecmp(working, "on", 2) == 0 &&
+        (working[2] == '\0' || isspace((unsigned char)working[2]) != 0)) {
         const char *lang_arg = working + 2;
         while (*lang_arg == ' ' || *lang_arg == '\t') {
             ++lang_arg;
         }
 
-        char first_token[16] = {0};
-        char second_token[16] = {0};
+        char first_token[32] = {0};
+        char second_token[32] = {0};
         int token_count =
-            sscanf(lang_arg, "%15s %15s", first_token, second_token);
+            sscanf(lang_arg, "%31s %31s", first_token, second_token);
 
         const char *lang_token = nullptr;
         const char *scope_token = nullptr;
+        session_codepage_t explicit_codepage = SESSION_CODEPAGE_COUNT;
         session_cp437_scope_t requested_scope = ctx->cp437_output_scope;
 
         if (token_count >= 1) {
-            session_ui_language_t token_language =
-                session_ui_language_from_code(first_token);
-            if (token_language != SESSION_UI_LANGUAGE_COUNT ||
-                strcasecmp(first_token, "en") == 0) {
-                lang_token = first_token;
-                if (token_count >= 2) {
-                    scope_token = second_token;
-                }
-            } else {
+            session_cp437_scope_t probe_scope = requested_scope;
+            if (session_cp437_scope_parse(first_token, &probe_scope)) {
                 scope_token = first_token;
                 if (token_count >= 2) {
                     lang_token = second_token;
                 }
+            } else {
+                lang_token = first_token;
+                if (token_count >= 2) {
+                    scope_token = second_token;
+                }
             }
         }
 
-        // If language is specified, set UI language
         if (lang_token != nullptr && lang_token[0] != '\0') {
-            // Try to parse language code
+            session_codepage_t parsed_cp = SESSION_CODEPAGE_COUNT;
             session_ui_language_t new_lang =
                 session_ui_language_from_code(lang_token);
-            if (new_lang != SESSION_UI_LANGUAGE_EN ||
-                strcasecmp(lang_token, "en") == 0) {
+            if (new_lang != SESSION_UI_LANGUAGE_COUNT) {
                 ctx->ui_language = new_lang;
-                /* Set the appropriate code page for the language */
                 ctx->active_codepage = session_codepage_for_language(new_lang);
                 if (ctx->owner != nullptr) {
                     host_store_ui_language(ctx->owner, ctx);
                 }
+            } else if (session_codepage_from_name(lang_token, &parsed_cp) &&
+                       parsed_cp != SESSION_CODEPAGE_UTF8) {
+                explicit_codepage = parsed_cp;
+                ctx->active_codepage = parsed_cp;
+                int cp_lang = session_codepage_language(parsed_cp);
+                if (cp_lang != SESSION_UI_LANGUAGE_COUNT) {
+                    ctx->ui_language = (session_ui_language_t)cp_lang;
+                    if (ctx->owner != nullptr) {
+                        host_store_ui_language(ctx->owner, ctx);
+                    }
+                }
+            } else {
+                session_send_system_line(
+                    ctx, "Unknown language or codepage. Try ko, jp, zh, en, "
+                         "cp949, euc-kr, johab, cp932, euc-jp, cp936, gb18030, "
+                         "cp950, big5, cp437, cp1251, cp850, or cp852.");
+                return;
             }
         } else {
-            /* No language specified, use code page for current UI language */
-            ctx->active_codepage =
-                session_codepage_for_language(ctx->ui_language);
+            /* Keep an explicit same-language codepage (e.g., EUC-KR for ko);
+             * otherwise select the default codepage for the current UI language. */
+            if (ctx->active_codepage == SESSION_CODEPAGE_UTF8 ||
+                ctx->active_codepage == SESSION_CODEPAGE_AUTO ||
+                ctx->active_codepage >= SESSION_CODEPAGE_COUNT ||
+                (session_codepage_language(ctx->active_codepage) !=
+                     SESSION_UI_LANGUAGE_COUNT &&
+                 session_codepage_language(ctx->active_codepage) !=
+                     (int)ctx->ui_language)) {
+                ctx->active_codepage =
+                    session_codepage_for_language(ctx->ui_language);
+            }
         }
 
         if (scope_token != nullptr && scope_token[0] != '\0') {
@@ -759,15 +778,18 @@ void session_handle_retro(session_ctx_t *ctx, const char *arguments)
         }
 
         ctx->cp437_output_scope = requested_scope;
-
         ctx->cp437_override = SESSION_CP437_OVERRIDE_FORCE_ON;
-        ctx->hybrid_output_mode = true;
+        ctx->cp437_input_enabled = true;
+        ctx->hybrid_output_mode = false;
+        ctx->codepage_ctx = (session_codepage_context_t){0};
+        ctx->multibyte_input_length = 0U;
         session_refresh_output_encoding(ctx);
 
         char message[SSH_CHATTER_MESSAGE_LIMIT];
         const char *codepage_name = session_codepage_name(ctx->active_codepage);
         const char *scope_label = session_cp437_scope_label(requested_scope);
-        if (lang_token != nullptr && lang_token[0] != '\0') {
+        if (lang_token != nullptr && lang_token[0] != '\0' &&
+            explicit_codepage == SESSION_CODEPAGE_COUNT) {
             snprintf(message, sizeof(message),
                      "Retro encoding enabled with language %s (%s) for %s. "
                      "Legacy code page input and output are forced on.",
@@ -784,15 +806,22 @@ void session_handle_retro(session_ctx_t *ctx, const char *arguments)
 
     if (strcasecmp(working, "off") == 0) {
         ctx->cp437_override = SESSION_CP437_OVERRIDE_FORCE_OFF;
+        ctx->cp437_input_enabled = false;
+        ctx->hybrid_output_mode = false;
+        ctx->codepage_ctx = (session_codepage_context_t){0};
+        ctx->multibyte_input_length = 0U;
         session_refresh_output_encoding(ctx);
         session_send_system_line(
             ctx,
-            "Retro encoding disabled. CP437 input and output are forced off.");
+            "Retro encoding disabled. Legacy code page input and output are "
+            "forced off.");
         return;
     }
 
     if (strcasecmp(working, "auto") == 0) {
         ctx->cp437_override = SESSION_CP437_OVERRIDE_NONE;
+        ctx->codepage_ctx = (session_codepage_context_t){0};
+        ctx->multibyte_input_length = 0U;
         session_refresh_output_encoding(ctx);
         session_send_system_line(
             ctx, "Retro encoding returned to automatic detection.");

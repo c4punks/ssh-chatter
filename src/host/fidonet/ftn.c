@@ -465,18 +465,26 @@ static const char *ftn_charset_iconv_name(const char *chrs)
         const char *ftn;
         const char *iconv;
     } kMap[] = {
-        {"UTF-8", "UTF-8"},       {"ASCII", "ASCII"},
-        {"IBMPC", "CP437"},       {"CP437", "CP437"},
-        {"CP850", "CP850"},       {"CP852", "CP852"},
-        {"CP865", "CP865"},       {"CP866", "CP866"},
-        {"CP1250", "CP1250"},     {"CP1251", "CP1251"},
-        {"CP1252", "CP1252"},     {"LATIN-1", "ISO-8859-1"},
+        {"UTF-8", "UTF-8"},        {"ASCII", "ASCII"},
+        {"IBMPC", "CP437"},        {"CP437", "CP437"},
+        {"CP850", "CP850"},        {"CP852", "CP852"},
+        {"CP865", "CP865"},        {"CP866", "CP866"},
+        {"CP1250", "CP1250"},      {"CP1251", "CP1251"},
+        {"CP1252", "CP1252"},      {"LATIN-1", "ISO-8859-1"},
         {"LATIN-2", "ISO-8859-2"}, {"LATIN-5", "ISO-8859-9"},
         {"LATIN-9", "ISO-8859-15"}, {"KOI8-R", "KOI8-R"},
-        {"KOI8-U", "KOI8-U"},     {"CP949", "CP949"},
-        {"EUC-KR", "EUC-KR"},     {"CP932", "CP932"},
-        {"SJIS", "SHIFT_JIS"},    {"CP936", "GBK"},
-        {"GBK", "GBK"},           {"BIG5", "BIG5"},
+        {"KOI8-U", "KOI8-U"},      {"CP949", "CP949"},
+        {"UHC", "CP949"},          {"MS949", "CP949"},
+        {"EUC-KR", "EUC-KR"},      {"EUCKR", "EUC-KR"},
+        {"KS_C_5601", "EUC-KR"},   {"KSC5601", "EUC-KR"},
+        {"JOHAB", "JOHAB"},        {"CP1361", "JOHAB"},
+        {"CP932", "CP932"},        {"SJIS", "SHIFT_JIS"},
+        {"SHIFT_JIS", "SHIFT_JIS"}, {"SHIFT-JIS", "SHIFT_JIS"},
+        {"EUC-JP", "EUC-JP"},      {"EUCJP", "EUC-JP"},
+        {"CP936", "CP936"},        {"GBK", "GBK"},
+        {"GB2312", "GBK"},         {"GB18030", "GB18030"},
+        {"CP950", "CP950"},        {"BIG5", "CP950"},
+        {"BIG5-HKSCS", "BIG5-HKSCS"},
     };
     if (chrs == nullptr) {
         return nullptr;
@@ -496,6 +504,61 @@ static const char *ftn_charset_iconv_name(const char *chrs)
     return nullptr;
 }
 
+static iconv_t ftn_iconv_open_to_utf8(const char *charset)
+{
+    if (charset == nullptr || strcasecmp(charset, "UTF-8") == 0) {
+        return (iconv_t)-1;
+    }
+    iconv_t cd = iconv_open("UTF-8", charset);
+    if (cd != (iconv_t)-1) {
+        return cd;
+    }
+    if (strcasecmp(charset, "CP949") == 0) {
+        static const char *const kAlt[] = {"UHC", "MSCP949", "EUC-KR"};
+        for (size_t idx = 0U; idx < sizeof(kAlt) / sizeof(kAlt[0]); ++idx) {
+            cd = iconv_open("UTF-8", kAlt[idx]);
+            if (cd != (iconv_t)-1) {
+                return cd;
+            }
+        }
+    } else if (strcasecmp(charset, "CP932") == 0) {
+        static const char *const kAlt[] = {"SHIFT_JIS", "SJIS"};
+        for (size_t idx = 0U; idx < sizeof(kAlt) / sizeof(kAlt[0]); ++idx) {
+            cd = iconv_open("UTF-8", kAlt[idx]);
+            if (cd != (iconv_t)-1) {
+                return cd;
+            }
+        }
+    } else if (strcasecmp(charset, "SHIFT_JIS") == 0) {
+        static const char *const kAlt[] = {"SJIS", "CP932"};
+        for (size_t idx = 0U; idx < sizeof(kAlt) / sizeof(kAlt[0]); ++idx) {
+            cd = iconv_open("UTF-8", kAlt[idx]);
+            if (cd != (iconv_t)-1) {
+                return cd;
+            }
+        }
+    } else if (strcasecmp(charset, "CP936") == 0 ||
+               strcasecmp(charset, "GBK") == 0) {
+        static const char *const kAlt[] = {"GBK", "GB18030", "GB2312"};
+        for (size_t idx = 0U; idx < sizeof(kAlt) / sizeof(kAlt[0]); ++idx) {
+            cd = iconv_open("UTF-8", kAlt[idx]);
+            if (cd != (iconv_t)-1) {
+                return cd;
+            }
+        }
+    } else if (strcasecmp(charset, "CP950") == 0 ||
+               strcasecmp(charset, "BIG5-HKSCS") == 0) {
+        static const char *const kAlt[] = {"BIG5-HKSCS", "BIG5"};
+        for (size_t idx = 0U; idx < sizeof(kAlt) / sizeof(kAlt[0]); ++idx) {
+            cd = iconv_open("UTF-8", kAlt[idx]);
+            if (cd != (iconv_t)-1) {
+                return cd;
+            }
+        }
+    }
+    return (iconv_t)-1;
+}
+
 /* Convert input (in_len bytes, charset is an iconv name) to a malloc'd
  * UTF-8 string.  Bytes the converter rejects become '?'. */
 static char *ftn_to_utf8(const char *input, size_t in_len, const char *charset)
@@ -505,22 +568,40 @@ static char *ftn_to_utf8(const char *input, size_t in_len, const char *charset)
     if (out == nullptr) {
         return nullptr;
     }
-    iconv_t cd = (iconv_t)-1;
-    if (charset != nullptr && strcasecmp(charset, "UTF-8") != 0) {
-        cd = iconv_open("UTF-8", charset);
-    }
+    iconv_t cd = ftn_iconv_open_to_utf8(charset);
     if (cd == (iconv_t)-1) {
-        /* UTF-8 (or unknown): copy, replacing invalid sequences. */
+        /* UTF-8 (or unknown): copy, replacing invalid RFC 3629 sequences. */
         size_t o = 0U;
         for (size_t i = 0U; i < in_len;) {
             unsigned char c = (unsigned char)input[i];
-            size_t need = c < 0x80U ? 1U
-                          : (c & 0xE0U) == 0xC0U ? 2U
-                          : (c & 0xF0U) == 0xE0U ? 3U
-                          : (c & 0xF8U) == 0xF0U ? 4U
-                                                 : 0U;
+            size_t need = 0U;
+            unsigned char b1_lo = 0x80U;
+            unsigned char b1_hi = 0xBFU;
+            if (c < 0x80U) {
+                need = 1U;
+            } else if (c >= 0xC2U && c <= 0xDFU) {
+                need = 2U;
+            } else if (c >= 0xE0U && c <= 0xEFU) {
+                need = 3U;
+                if (c == 0xE0U) {
+                    b1_lo = 0xA0U;
+                } else if (c == 0xEDU) {
+                    b1_hi = 0x9FU;
+                }
+            } else if (c >= 0xF0U && c <= 0xF4U) {
+                need = 4U;
+                if (c == 0xF0U) {
+                    b1_lo = 0x90U;
+                } else if (c == 0xF4U) {
+                    b1_hi = 0x8FU;
+                }
+            }
             bool ok = need > 0U && i + need <= in_len;
-            for (size_t k = 1U; ok && k < need; ++k) {
+            if (ok && need >= 2U) {
+                unsigned char b1 = (unsigned char)input[i + 1U];
+                ok = (b1 >= b1_lo && b1 <= b1_hi);
+            }
+            for (size_t k = 2U; ok && k < need; ++k) {
                 ok = ((unsigned char)input[i + k] & 0xC0U) == 0x80U;
             }
             if (ok) {

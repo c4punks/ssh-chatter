@@ -2201,8 +2201,9 @@ static const session_help_entry_t kSessionHelpExtended[] = {
     },
     {
         .kind = SESSION_HELP_ENTRY_COMMAND,
-        .label = "retro <...|keyboard "
-                 "<on|off|status|cp437|cp949|cp932|cp936|cp1251|cp850|cp852>|"
+        .label = "retro <on [lang|codepage] [scope]|off|auto|status|keyboard "
+                 "<on|off|status|auto|cp437|cp949|euc-kr|johab|cp932|euc-jp|"
+                 "cp936|gb18030|cp950|big5|cp1251|cp850|cp852>|"
                  "ui <system|chat|all|status|hybrid|utf8|jp>>",
         .description =
             {

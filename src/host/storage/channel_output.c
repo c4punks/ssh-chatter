@@ -290,10 +290,27 @@ static const char *session_cp437_ascii_replacement(uint32_t codepoint)
     return nullptr;
 }
 
-static char *session_cp437_normalize_utf8(const char *data, size_t length,
-                                          size_t *normalized_length)
+static const cp437_replacement_t kCjkAsciiReplacements[] = {
+    {0x21B3U, "->"},
+};
+
+static const char *session_cjk_ascii_replacement(uint32_t codepoint)
 {
-    if (data == nullptr || length == 0U) {
+    for (size_t idx = 0U; idx < sizeof(kCjkAsciiReplacements) /
+                                    sizeof(kCjkAsciiReplacements[0]);
+         ++idx) {
+        if (kCjkAsciiReplacements[idx].codepoint == codepoint) {
+            return kCjkAsciiReplacements[idx].replacement;
+        }
+    }
+    return nullptr;
+}
+
+static char *session_normalize_utf8_with(const char *data, size_t length,
+                                         const char *(*lookup)(uint32_t),
+                                         size_t *normalized_length)
+{
+    if (data == nullptr || length == 0U || lookup == nullptr) {
         if (normalized_length != nullptr) {
             *normalized_length = length;
         }
@@ -315,7 +332,7 @@ static char *session_cp437_normalize_utf8(const char *data, size_t length,
             consumed = 1U;
         }
 
-        const char *replacement = session_cp437_ascii_replacement(codepoint);
+        const char *replacement = lookup(codepoint);
         if (replacement != nullptr) {
             modified = true;
             size_t rep_len = strlen(replacement);
@@ -368,117 +385,6 @@ static char *session_cp437_normalize_utf8(const char *data, size_t length,
     return copy;
 }
 
-static bool __attribute__((unused))
-session_channel_write_cp437(session_ctx_t *ctx, const char *data, size_t length)
-{
-    if (ctx == nullptr || data == nullptr || length == 0U) {
-        return true;
-    }
-
-    iconv_t descriptor = iconv_open("CP437//TRANSLIT", "UTF-8");
-    if (descriptor == (iconv_t)(-1)) {
-        return session_channel_write_all(ctx, data, length);
-    }
-
-    if (length > (SIZE_MAX - 16U) / 4U) {
-        iconv_close(descriptor);
-        return session_channel_write_all(ctx, data, length);
-    }
-
-    size_t capacity = (length > 0U ? length : 1U) * 4U + 16U;
-    sshc_abstract_byte_buffer_t buffer;
-    sshc_abstract_byte_buffer_init(&buffer);
-    if (!sshc_abstract_byte_buffer_reserve_total(&buffer, capacity)) {
-        iconv_close(descriptor);
-        return session_channel_write_all(ctx, data, length);
-    }
-
-    size_t normalized_length = 0U;
-    char *normalized =
-        session_cp437_normalize_utf8(data, length, &normalized_length);
-
-    const char *input_cursor = normalized != nullptr ? normalized : data;
-    size_t input_remaining = normalized != nullptr ? normalized_length : length;
-    bool fallback_to_plaintext = false;
-    size_t produced = 0U;
-
-    while (input_remaining > 0U) {
-        if (!sshc_abstract_byte_buffer_reserve_total(&buffer, capacity)) {
-            fallback_to_plaintext = true;
-            break;
-        }
-        ttak_abstract_map_t write_map = {0};
-        if (ttak_abstract_map(buffer.storage, produced, buffer.capacity - produced,
-                              TTAK_ABSTRACT_ACCESS_WRITE, &write_map) != 0) {
-            fallback_to_plaintext = true;
-            break;
-        }
-        char *output_cursor = (char *)write_map.data;
-        size_t output_remaining = buffer.capacity - produced;
-        size_t result =
-            iconv(descriptor, (char **)&input_cursor, &input_remaining,
-                  &output_cursor, &output_remaining);
-        produced = buffer.capacity - output_remaining;
-        ttak_abstract_unmap(&write_map);
-        if (result == (size_t)-1) {
-            if (errno == E2BIG) {
-                size_t new_capacity = capacity * 2U;
-                if (new_capacity <= capacity) {
-                    new_capacity = capacity + length + 32U;
-                }
-                capacity = new_capacity;
-                continue;
-            }
-            if (errno == EILSEQ || errno == EINVAL) {
-                ++input_cursor;
-                --input_remaining;
-                if (output_remaining == 0U) {
-                    size_t new_capacity = capacity * 2U;
-                    if (new_capacity <= capacity) {
-                        new_capacity = capacity + length + 32U;
-                    }
-                    capacity = new_capacity;
-                    continue;
-                }
-                if (!sshc_abstract_byte_buffer_append(&buffer, "?", 1U)) {
-                    fallback_to_plaintext = true;
-                    break;
-                }
-                produced += 1U;
-                continue;
-            }
-            fallback_to_plaintext = true;
-            break;
-        }
-    }
-    buffer.length = produced;
-
-    iconv_close(descriptor);
-    bool success = false;
-    if (fallback_to_plaintext) {
-        const char *fallback_data = normalized != nullptr ? normalized : data;
-        size_t fallback_length =
-            normalized != nullptr ? normalized_length : length;
-        success =
-            session_channel_write_all(ctx, fallback_data, fallback_length);
-    } else {
-        ttak_abstract_map_t read_map = {0};
-        if (produced == 0U ||
-            ttak_abstract_map(buffer.storage, 0U, produced,
-                              TTAK_ABSTRACT_ACCESS_READ, &read_map) != 0) {
-            success = true;
-        } else {
-            success = session_channel_write_all(ctx, read_map.data, produced);
-        }
-        ttak_abstract_unmap(&read_map);
-    }
-    sshc_abstract_byte_buffer_free(&buffer);
-    if (normalized != nullptr) {
-        sshc_gc_free(normalized);
-    }
-    return success;
-}
-
 static bool session_channel_write_codepage(session_ctx_t *ctx, const char *data,
                                            size_t length,
                                            session_codepage_t codepage)
@@ -487,127 +393,59 @@ static bool session_channel_write_codepage(session_ctx_t *ctx, const char *data,
         return true;
     }
 
-    /* For UTF-8 or unknown codepages, just pass through */
-    if (codepage == SESSION_CODEPAGE_UTF8) {
+    session_codepage_t effective_codepage = codepage;
+    if (effective_codepage == SESSION_CODEPAGE_AUTO) {
+        effective_codepage = session_codepage_for_language(ctx->ui_language);
+    }
+
+    /* For UTF-8 or unknown codepages, pass through untouched. */
+    if (effective_codepage == SESSION_CODEPAGE_UTF8 ||
+        effective_codepage >= SESSION_CODEPAGE_AUTO) {
         return session_channel_write_all(ctx, data, length);
     }
 
     const bool hybrid_auto =
-        ctx != nullptr && ctx->cp437_override == SESSION_CP437_OVERRIDE_NONE;
-    const bool contains_unicode = sshc_chardet_prefers_utf8(data, length);
-
-    if (hybrid_auto && contains_unicode && !ctx->prefer_cp437_output) {
-        /* Hybrid mode: leave Unicode intact when retro is not preferred */
+        ctx->cp437_override == SESSION_CP437_OVERRIDE_NONE;
+    if (hybrid_auto && !ctx->prefer_cp437_output &&
+        sshc_chardet_prefers_utf8(data, length)) {
         return session_channel_write_all(ctx, data, length);
     }
 
-    const char *iconv_name = session_codepage_iconv_name(codepage);
-    if (iconv_name == nullptr) {
-        return session_channel_write_all(ctx, data, length);
-    }
-
-    iconv_t descriptor = iconv_open(iconv_name, "UTF-8");
-    if (descriptor == (iconv_t)(-1)) {
-        return session_channel_write_all(ctx, data, length);
-    }
-
-    if (length > (SIZE_MAX - 16U) / 4U) {
-        iconv_close(descriptor);
-        return session_channel_write_all(ctx, data, length);
-    }
-
-    size_t capacity = (length > 0U ? length : 1U) * 4U + 16U;
-    sshc_abstract_byte_buffer_t buffer;
-    sshc_abstract_byte_buffer_init(&buffer);
-    if (!sshc_abstract_byte_buffer_reserve_total(&buffer, capacity)) {
-        iconv_close(descriptor);
-        return session_channel_write_all(ctx, data, length);
-    }
-
-    /* For CP437, apply normalization. For others, use data as-is */
     size_t normalized_length = 0U;
     char *normalized = nullptr;
-    if (codepage == SESSION_CODEPAGE_CP437) {
-        normalized =
-            session_cp437_normalize_utf8(data, length, &normalized_length);
+    if (effective_codepage == SESSION_CODEPAGE_CP437) {
+        normalized = session_normalize_utf8_with(
+            data, length, session_cp437_ascii_replacement, &normalized_length);
+    } else if (session_codepage_is_east_asian(effective_codepage)) {
+        normalized = session_normalize_utf8_with(
+            data, length, session_cjk_ascii_replacement, &normalized_length);
     }
 
     const char *input_cursor = normalized != nullptr ? normalized : data;
     size_t input_remaining = normalized != nullptr ? normalized_length : length;
-    bool fallback_to_plaintext = false;
-    size_t produced = 0U;
 
+    bool success = true;
+    char chunk_buffer[1024];
     while (input_remaining > 0U) {
-        if (!sshc_abstract_byte_buffer_reserve_total(&buffer, capacity)) {
-            fallback_to_plaintext = true;
+        size_t consumed = 0U;
+        size_t produced = session_utf8_to_codepage_chunk(
+            effective_codepage, input_cursor, input_remaining, &consumed,
+            chunk_buffer, sizeof(chunk_buffer));
+        if (consumed == 0U) {
+            /* Converter unavailable for this codepage: fall back cleanly. */
+            success =
+                session_channel_write_all(ctx, input_cursor, input_remaining);
             break;
         }
-        ttak_abstract_map_t write_map = {0};
-        if (ttak_abstract_map(buffer.storage, produced, buffer.capacity - produced,
-                              TTAK_ABSTRACT_ACCESS_WRITE, &write_map) != 0) {
-            fallback_to_plaintext = true;
+        if (produced > 0U &&
+            !session_channel_write_all(ctx, chunk_buffer, produced)) {
+            success = false;
             break;
         }
-        char *output_cursor = (char *)write_map.data;
-        size_t output_remaining = buffer.capacity - produced;
-        size_t result =
-            iconv(descriptor, (char **)&input_cursor, &input_remaining,
-                  &output_cursor, &output_remaining);
-        produced = buffer.capacity - output_remaining;
-        ttak_abstract_unmap(&write_map);
-        if (result == (size_t)-1) {
-            if (errno == E2BIG) {
-                size_t new_capacity = capacity * 2U;
-                if (new_capacity <= capacity) {
-                    new_capacity = capacity + length + 32U;
-                }
-                capacity = new_capacity;
-                continue;
-            }
-            if (errno == EILSEQ || errno == EINVAL) {
-                ++input_cursor;
-                --input_remaining;
-                if (output_remaining == 0U) {
-                    size_t new_capacity = capacity * 2U;
-                    if (new_capacity <= capacity) {
-                        new_capacity = capacity + length + 32U;
-                    }
-                    capacity = new_capacity;
-                    continue;
-                }
-                if (!sshc_abstract_byte_buffer_append(&buffer, "?", 1U)) {
-                    fallback_to_plaintext = true;
-                    break;
-                }
-                produced += 1U;
-                continue;
-            }
-            fallback_to_plaintext = true;
-            break;
-        }
+        input_cursor += consumed;
+        input_remaining -= consumed;
     }
-    buffer.length = produced;
 
-    iconv_close(descriptor);
-    bool success = false;
-    if (fallback_to_plaintext) {
-        const char *fallback_data = normalized != nullptr ? normalized : data;
-        size_t fallback_length =
-            normalized != nullptr ? normalized_length : length;
-        success =
-            session_channel_write_all(ctx, fallback_data, fallback_length);
-    } else {
-        ttak_abstract_map_t read_map = {0};
-        if (produced == 0U ||
-            ttak_abstract_map(buffer.storage, 0U, produced,
-                              TTAK_ABSTRACT_ACCESS_READ, &read_map) != 0) {
-            success = true;
-        } else {
-            success = session_channel_write_all(ctx, read_map.data, produced);
-        }
-        ttak_abstract_unmap(&read_map);
-    }
-    sshc_abstract_byte_buffer_free(&buffer);
     if (normalized != nullptr) {
         sshc_gc_free(normalized);
     }
@@ -733,33 +571,8 @@ static bool session_output_requires_utf8(const char *data, size_t length)
         return false;
     }
 
-    mbstate_t state;
-    memset(&state, 0, sizeof(state));
-
-    const char *cursor = data;
-    size_t remaining = length;
-    while (remaining > 0U) {
-        wchar_t wc;
-        size_t consumed = mbrtowc(&wc, cursor, remaining, &state);
-        if (consumed == (size_t)-2 || consumed == (size_t)-1) {
-            return true;
-        }
-
-        if (consumed == 0U) {
-            ++cursor;
-            --remaining;
-            continue;
-        }
-
-        if (consumed > 1U) {
-            return true;
-        }
-
-        cursor += consumed;
-        remaining -= consumed;
-    }
-
-    return false;
+    /* Pure-C RFC 3629 UTF-8 check: independent of process LC_CTYPE locale. */
+    return sshc_chardet_prefers_utf8(data, length);
 }
 
 
