@@ -352,6 +352,20 @@ static iconv_t door_enc_open_iconv(int encoding)
     return (iconv_t)-1;
 }
 
+static void door_emit_passthrough_with_pending(
+    doorgame_session_t *s, const doorgame_session_ops_t *sops,
+    host_door_runner_t *runner, const void *src, size_t len)
+{
+    if (runner->has_pending_byte) {
+        const unsigned char pending = runner->pending_byte;
+        runner->has_pending_byte = false;
+        (void)sops->write_all(s, &pending, 1U);
+    }
+    if (src != nullptr && len > 0U) {
+        (void)sops->write_all(s, src, len);
+    }
+}
+
 /* Convert `len` bytes of `src` from runner->detected_encoding into UTF-8 and
  * write to the SSH session via session_channel_write. Falls back to
  * passthrough on conversion failure. Preserves any trailing incomplete DBCS
@@ -368,13 +382,13 @@ static void door_emit_converted(doorgame_session_t *s,
     if (runner->detected_encoding == DOOR_ENC_PASSTHROUGH ||
         runner->detected_encoding == DOOR_ENC_UTF8 ||
         runner->detected_encoding == DOOR_ENC_UNKNOWN) {
-        (void)sops->write_all(s, src, len);
+        door_emit_passthrough_with_pending(s, sops, runner, src, len);
         return;
     }
 
     iconv_t cd = door_enc_open_iconv(runner->detected_encoding);
     if (cd == (iconv_t)-1) {
-        (void)sops->write_all(s, src, len);
+        door_emit_passthrough_with_pending(s, sops, runner, src, len);
         return;
     }
 
@@ -383,13 +397,15 @@ static void door_emit_converted(doorgame_session_t *s,
     size_t total_len = len;
     if (runner->has_pending_byte) {
         combined = (unsigned char *)sops->gc_malloc(len + 1U);
-        if (combined != nullptr) {
-            combined[0] = runner->pending_byte;
-            memcpy(combined + 1U, src, len);
-            in_base = combined;
-            total_len = len + 1U;
-            runner->has_pending_byte = false;
+        if (combined == nullptr) {
+            iconv_close(cd);
+            door_emit_passthrough_with_pending(s, sops, runner, src, len);
+            return;
         }
+        combined[0] = runner->pending_byte;
+        memcpy(combined + 1U, src, len);
+        in_base = combined;
+        total_len = len + 1U;
     }
 
     /* Output buffer roughly 4× input — Korean glyphs occupy 3 bytes in
@@ -402,9 +418,12 @@ static void door_emit_converted(doorgame_session_t *s,
             sops->gc_free(combined);
         }
         iconv_close(cd);
-        sops->write(s, src, len);
+        door_emit_passthrough_with_pending(s, sops, runner, src, len);
         return;
     }
+
+    /* Combined input is guaranteed to be consumed below; clear pending now. */
+    runner->has_pending_byte = false;
 
     char *in_ptr = (char *)in_base; /* iconv signature requires non-const */
     size_t in_left = total_len;
@@ -468,16 +487,24 @@ static void door_flush_detect_buffer(doorgame_session_t *s,
                                      const doorgame_session_ops_t *sops,
                                      host_door_runner_t *runner)
 {
-    if (s == nullptr || sops == nullptr || runner == nullptr || runner->detect_length == 0U) {
+    if (s == nullptr || sops == nullptr || runner == nullptr) {
         return;
     }
 
-    runner->detected_encoding =
-        door_enc_decide(runner->detect_buffer, runner->detect_length);
-    runner->encoding_decided = true;
-    door_emit_converted(s, sops, runner, runner->detect_buffer,
-                        runner->detect_length);
-    runner->detect_length = 0U;
+    if (runner->detect_length > 0U) {
+        runner->detected_encoding =
+            door_enc_decide(runner->detect_buffer, runner->detect_length);
+        runner->encoding_decided = true;
+        door_emit_converted(s, sops, runner, runner->detect_buffer,
+                            runner->detect_length);
+        runner->detect_length = 0U;
+    }
+
+    if (runner->has_pending_byte) {
+        runner->has_pending_byte = false;
+        static const char kReplacement[] = "\xEF\xBF\xBD";
+        (void)sops->write_all(s, kReplacement, sizeof(kReplacement) - 1U);
+    }
 }
 
 void doorgame_list(doorgame_session_t *s, doorgame_host_t *h,

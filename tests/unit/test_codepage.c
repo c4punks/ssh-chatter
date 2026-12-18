@@ -507,6 +507,78 @@ TEST(stream_auto_detect_waits_for_complete_character)
     CHECK(!incomplete);
 }
 
+TEST(codepage_review_regressions)
+{
+    /* big5-hkscs is not aliased to plain CP950. */
+    session_codepage_t parsed = SESSION_CODEPAGE_UTF8;
+    CHECK(!session_codepage_from_name("big5-hkscs", &parsed));
+
+    /* Full-buffer EUC-KR/EUC-JP/CP950 must reject C1 pass-through like the
+     * byte-wise decoder. */
+    char out[64];
+    const unsigned char euckr_c1[] = {0x8C, 0x63, 0xC7, 0xD1};
+    size_t n = session_codepage_to_utf8(SESSION_CODEPAGE_EUC_KR, euckr_c1,
+                                        sizeof(euckr_c1), out, sizeof(out));
+    out[n] = '\0';
+    CHECK_STR_EQ(out, "?c한");
+
+    const unsigned char euckr_lead_then_c1[] = {0xC7, 0x8C, 0x63, 0xC7, 0xD1};
+    n = session_codepage_to_utf8(SESSION_CODEPAGE_EUC_KR, euckr_lead_then_c1,
+                                 sizeof(euckr_lead_then_c1), out, sizeof(out));
+    out[n] = '\0';
+    CHECK_STR_EQ(out, "??c한");
+
+    const unsigned char eucjp_c1[] = {0x80, 0xC6, 0xFC};
+    n = session_codepage_to_utf8(SESSION_CODEPAGE_EUC_JP, eucjp_c1,
+                                 sizeof(eucjp_c1), out, sizeof(out));
+    out[n] = '\0';
+    CHECK_STR_EQ(out, "?日");
+
+    const unsigned char cp950_c1[] = {0x80, 0xA4, 0xA4};
+    n = session_codepage_to_utf8(SESSION_CODEPAGE_CP950, cp950_c1,
+                                 sizeof(cp950_c1), out, sizeof(out));
+    out[n] = '\0';
+    CHECK_STR_EQ(out, "?中");
+
+    /* Chunk UTF-8 fast path must return 0 when capacity cannot hold 1st glyph. */
+    const char *eacute = "\xC3\xA9";
+    size_t consumed = 99U;
+    n = session_utf8_to_codepage_chunk(SESSION_CODEPAGE_UTF8, eacute, 2U,
+                                       &consumed, out, 1U);
+    CHECK_EQ(n, 0U);
+    CHECK_EQ(consumed, 0U);
+    n = session_utf8_to_codepage_chunk(SESSION_CODEPAGE_UTF8, eacute, 2U,
+                                       &consumed, out, 2U);
+    CHECK_EQ(n, 2U);
+    CHECK_EQ(consumed, 2U);
+    CHECK_MEM_EQ(out, eacute, 2U);
+
+    /* Streaming CP936 preserves 0x80 Euro AND decodes 4-byte GB18030 quads,
+     * while recovering identically on non-GB18030 bytes. */
+    const unsigned char gbk_gb18030_mix[] = {
+        0xD6, 0xD0, 0x80, 0x95, 0x32, 0x82, 0x36, 0x95, 0x32, 'A'};
+    session_codepage_context_t ctx = {0};
+    char stream_out[64];
+    size_t stream_len = 0U;
+    for (size_t idx = 0U; idx < sizeof(gbk_gb18030_mix); ++idx) {
+        char piece[16];
+        size_t got = session_codepage_byte_to_utf8(
+            SESSION_CODEPAGE_CP936, &ctx, gbk_gb18030_mix[idx], piece,
+            sizeof(piece));
+        if (got > 0U) {
+            memcpy(stream_out + stream_len, piece, got);
+            stream_len += got;
+        }
+    }
+    stream_out[stream_len] = '\0';
+    CHECK_STR_EQ(stream_out, "中€𠀀?2A");
+
+    /* Unrecognized Latin-1 text must not double-free uchardet when enabled. */
+    const unsigned char latin1[] =
+        "caf\xE9 r\xE9sum\xE9 na\xEFve \xFC" "ber gar\xE7on cr\xE8me br\xFBl\xE9" "e";
+    (void)session_codepage_detect_auto(latin1, sizeof(latin1) - 1U);
+}
+
 int main(void)
 {
     RUN_TEST(codepage_names_and_aliases);
@@ -526,5 +598,6 @@ int main(void)
     RUN_TEST(auto_detect);
     RUN_TEST(auto_detect_east_asian_heuristics);
     RUN_TEST(stream_auto_detect_waits_for_complete_character);
+    RUN_TEST(codepage_review_regressions);
     return TEST_REPORT();
 }

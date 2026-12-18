@@ -631,11 +631,13 @@ TEST(session_input_decoder_handles_mbcs_without_spurious_qmark_and_stream_auto)
     ctx.multibyte_input_length = 0U;
 
     /* Feed "한글\r" in CP949 with a backspace removing "글" and retyping "가". */
+    ctx.telnet_eof = false;
+    ctx.telnet_consume_next_lf = false;
+    ctx.telnet_pending_valid = false;
     const unsigned char telnet_stream[] = {0xC7, 0xD1, 0xB1, 0xDB, 0x7F,
                                            0xB0, 0xA1, '\r'};
     CHECK_EQ(write(fds[0], telnet_stream, sizeof(telnet_stream)),
              (ssize_t)sizeof(telnet_stream));
-    shutdown(fds[0], SHUT_WR);
 
     char collected[128] = {0};
     CHECK(session_telnet_collect_line(&ctx, collected, sizeof(collected),
@@ -660,7 +662,170 @@ TEST(session_input_decoder_handles_mbcs_without_spurious_qmark_and_stream_auto)
     CHECK(strstr(echo_buf, "\b \b\b \b") != NULL);
 
     close(fds[0]);
+
+    /* Regression: aborted UTF-8 recovery "?A" must track each codepoint
+     * separately in glyph_sizes and password masking. */
+    {
+        int pfds[2];
+        CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, pfds), 0);
+        ctx.transport_kind = SESSION_TRANSPORT_TELNET;
+        ctx.telnet_fd = pfds[1];
+        ctx.telnet_eof = false;
+        ctx.telnet_consume_next_lf = false;
+        ctx.telnet_pending_valid = false;
+        ctx.cp437_input_enabled = false;
+        ctx.active_codepage = SESSION_CODEPAGE_UTF8;
+        ctx.codepage_ctx = (session_codepage_context_t){0};
+        ctx.multibyte_input_length = 0U;
+
+        const unsigned char masked_in[] = {0xE2, 'A', 0x7F, '\r'};
+        CHECK_EQ(write(pfds[0], masked_in, sizeof(masked_in)),
+                 (ssize_t)sizeof(masked_in));
+
+        char masked_out[64] = {0};
+        CHECK(session_telnet_collect_line(&ctx, masked_out, sizeof(masked_out),
+                                          true));
+        /* Backspace deletes only 'A', leaving '?'. */
+        CHECK_STR_EQ(masked_out, "?");
+
+        close(pfds[1]);
+        char mask_echo[128] = {0};
+        size_t mask_used = 0U;
+        while (mask_used + 1U < sizeof(mask_echo)) {
+            ssize_t rn = read(pfds[0], mask_echo + mask_used,
+                              sizeof(mask_echo) - mask_used - 1U);
+            if (rn <= 0) {
+                break;
+            }
+            mask_used += (size_t)rn;
+        }
+        mask_echo[mask_used] = '\0';
+        CHECK_STR_EQ(mask_echo, "**\b \b\r\n");
+        close(pfds[0]);
+    }
+
+    /* Regression: streaming AUTO on 中𠀀 (shared GBK prefix + GB18030 4-byte)
+     * decodes both characters without losing 𠀀 after locking CP936. */
+    {
+        int gfds[2];
+        CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, gfds), 0);
+        ctx.transport_kind = SESSION_TRANSPORT_TELNET;
+        ctx.telnet_fd = gfds[1];
+        ctx.telnet_eof = false;
+        ctx.telnet_consume_next_lf = false;
+        ctx.telnet_pending_valid = false;
+        ctx.cp437_input_enabled = true;
+        ctx.active_codepage = SESSION_CODEPAGE_AUTO;
+        ctx.codepage_ctx = (session_codepage_context_t){0};
+        ctx.multibyte_input_length = 0U;
+
+        const unsigned char gb_stream[] = {0xD6, 0xD0, 0x95, 0x32,
+                                           0x82, 0x36, '\r'};
+        CHECK_EQ(write(gfds[0], gb_stream, sizeof(gb_stream)),
+                 (ssize_t)sizeof(gb_stream));
+
+        char gb_out[64] = {0};
+        CHECK(session_telnet_collect_line(&ctx, gb_out, sizeof(gb_out), false));
+        CHECK_STR_EQ(gb_out, "中𠀀");
+        close(gfds[1]);
+        close(gfds[0]);
+    }
+
+    /* Regression: session_read_line keeps /login password bytes verbatim
+     * without codepage conversion or '?' substitution, with 1:1 '*' masking. */
+    {
+        int lfds[2];
+        CHECK_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, lfds), 0);
+        ctx.transport_kind = SESSION_TRANSPORT_TELNET;
+        ctx.telnet_fd = lfds[1];
+        ctx.telnet_eof = false;
+        ctx.telnet_consume_next_lf = false;
+        ctx.telnet_pending_valid = false;
+        ctx.cp437_input_enabled = true;
+        ctx.active_codepage = SESSION_CODEPAGE_CP949;
+        ctx.codepage_ctx = (session_codepage_context_t){0};
+        ctx.multibyte_input_length = 0U;
+
+        const unsigned char login_in[] = {'/',  'l',  'o',  'g', 'i',  'n',
+                                          ' ',  0xB0, 0xA1, 0x7F, 0xA1, '\r'};
+        CHECK_EQ(write(lfds[0], login_in, sizeof(login_in)),
+                 (ssize_t)sizeof(login_in));
+
+        char login_out[64] = {0};
+        CHECK(session_read_line(&ctx, login_out, sizeof(login_out), false));
+        const unsigned char expected_login[] = {'/', 'l', 'o',  'g', 'i',
+                                                'n', ' ', 0xB0, 0xA1};
+        CHECK_EQ(strlen(login_out), sizeof(expected_login));
+        CHECK_MEM_EQ(login_out, expected_login, sizeof(expected_login));
+
+        close(lfds[1]);
+        char login_echo[128] = {0};
+        size_t login_echo_used = 0U;
+        while (login_echo_used + 1U < sizeof(login_echo)) {
+            ssize_t rn = read(lfds[0], login_echo + login_echo_used,
+                              sizeof(login_echo) - login_echo_used - 1U);
+            if (rn <= 0) {
+                break;
+            }
+            login_echo_used += (size_t)rn;
+        }
+        login_echo[login_echo_used] = '\0';
+        CHECK_STR_EQ(login_echo, "/login **\b \b*\r\n");
+        close(lfds[0]);
+    }
 #endif
+
+    /* Regression: /retro keyboard utf8 preserves retro output codepage. */
+    ctx.transport_kind = SESSION_TRANSPORT_SSH;
+    ctx.telnet_fd = -1;
+    session_handle_retro(&ctx, "on euc-kr");
+    CHECK_EQ(ctx.active_codepage, SESSION_CODEPAGE_EUC_KR);
+    CHECK(ctx.cp437_input_enabled);
+    session_handle_retro(&ctx, "keyboard utf8");
+    CHECK(!ctx.cp437_input_enabled);
+    CHECK_EQ(ctx.active_codepage, SESSION_CODEPAGE_EUC_KR);
+
+    /* Regression: zero-width combining marks report width 0, CJK reports 2. */
+    CHECK_EQ(session_utf8_char_width("\xE3\x82\x99", 3U), 0); /* U+3099 */
+    CHECK_EQ(session_utf8_char_width("\xE3\x80\xAA", 3U), 0); /* U+302A */
+    CHECK_EQ(session_utf8_char_width("\xEF\xB8\xA0", 3U), 0); /* U+FE20 */
+    CHECK_EQ(session_utf8_char_width("한", 3U), 2);
+
+    /* Regression: session_set_input_text & session_clear_input_base reset
+     * pending decoder state so history recall cannot leak '?' prefixes. */
+    ctx.cp437_input_enabled = false;
+    ctx.multibyte_input_buffer[0] = 0xEA;
+    ctx.multibyte_input_length = 1U;
+    ctx.codepage_ctx.state = 1;
+    session_set_input_text(&ctx, "recalled");
+    CHECK_EQ(ctx.multibyte_input_length, 0U);
+    CHECK_EQ(ctx.codepage_ctx.state, 0);
+
+    ctx.multibyte_input_buffer[0] = 0xEA;
+    ctx.multibyte_input_length = 1U;
+    ctx.codepage_ctx.state = 1;
+    session_clear_input_without_prompt(&ctx);
+    CHECK_EQ(ctx.multibyte_input_length, 0U);
+    CHECK_EQ(ctx.codepage_ctx.state, 0);
+
+    /* Regression: /retro help label fits completely without truncation. */
+    char help_buf[SSH_CHATTER_MESSAGE_LIMIT] = {0};
+    bool found_retro_help = false;
+    for (size_t idx = 0U;
+         idx < sizeof(kSessionHelpExtended) / sizeof(kSessionHelpExtended[0]);
+         ++idx) {
+        if (kSessionHelpExtended[idx].label != NULL &&
+            strncmp(kSessionHelpExtended[idx].label, "retro ", 6U) == 0) {
+            session_format_help_line(&ctx, &kSessionHelpExtended[idx],
+                                     kSessionHelpExtended[idx].description[0],
+                                     help_buf, sizeof(help_buf));
+            found_retro_help = true;
+            break;
+        }
+    }
+    CHECK(found_retro_help);
+    CHECK(strstr(help_buf, "gb18030") != NULL);
+    CHECK(strstr(help_buf, "ui <system|chat|all|status|hybrid|utf8|jp>") != NULL);
 
     free_host(host);
 }

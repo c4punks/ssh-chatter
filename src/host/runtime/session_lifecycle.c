@@ -525,20 +525,21 @@ static bool session_read_line(session_ctx_t *ctx, char *buf, size_t max_len, boo
         }
 
         if (ch == '\b' || (unsigned char)ch == 0x7fU) {
-            if (ctx->codepage_ctx.state != 0 ||
-                ctx->multibyte_input_length > 0U) {
+            const bool mask = mask_input || session_is_password_command(buf);
+            if (!mask && (ctx->codepage_ctx.state != 0 ||
+                          ctx->multibyte_input_length > 0U)) {
                 ctx->codepage_ctx = (session_codepage_context_t){0};
                 ctx->multibyte_input_length = 0U;
                 continue;
             }
             if (length > 0U) {
-                const size_t char_len =
-                    session_utf8_prev_char_len(buf, length);
-                const size_t remove =
-                    (char_len > 0U && char_len <= length) ? char_len : 1U;
-                const bool mask = mask_input || session_is_password_command(buf);
+                size_t remove = 1U;
                 int erase_cols = 1;
                 if (!mask) {
+                    const size_t char_len =
+                        session_utf8_prev_char_len(buf, length);
+                    remove =
+                        (char_len > 0U && char_len <= length) ? char_len : 1U;
                     erase_cols =
                         session_utf8_char_width(&buf[length - remove], remove);
                     if (erase_cols <= 0) {
@@ -559,6 +560,20 @@ static bool session_read_line(session_ctx_t *ctx, char *buf, size_t max_len, boo
             continue;
         }
 
+        /* Keep password bytes verbatim without terminal codepage decoding or
+         * '?' substitution so /login and /signup stay compatible with direct
+         * SSH password authentication, legacy accounts, and 1:1 '*' masking. */
+        const bool mask = mask_input || session_is_password_command(buf);
+        if (mask) {
+            ctx->codepage_ctx = (session_codepage_context_t){0};
+            ctx->multibyte_input_length = 0U;
+            buf[length++] = ch;
+            buf[length] = '\0';
+            session_channel_write(ctx, "*", 1U);
+            session_channel_flush(ctx);
+            continue;
+        }
+
         char encoded[32];
         bool pending_multibyte = false;
         size_t encoded_len = session_decode_input_byte(
@@ -575,15 +590,10 @@ static bool session_read_line(session_ctx_t *ctx, char *buf, size_t max_len, boo
             continue;
         }
 
-        const bool mask = mask_input || session_is_password_command(buf);
         memcpy(&buf[length], encoded, encoded_len);
         length += encoded_len;
         buf[length] = '\0';
-        if (mask) {
-            session_channel_write(ctx, "*", 1U);
-        } else {
-            session_local_echo_bytes(ctx, encoded, encoded_len);
-        }
+        session_local_echo_bytes(ctx, encoded, encoded_len);
         session_channel_flush(ctx);
     }
     buf[length] = '\0';
@@ -1750,6 +1760,8 @@ static void *session_thread(void *arg)
             if (ch == '\r' && ctx->bbs_post_pending &&
                 ctx->pending_bbs_editing_line && ctx->input_length == 0U &&
                 !ctx->bracket_paste_active) {
+                ctx->codepage_ctx = (session_codepage_context_t){0};
+                ctx->multibyte_input_length = 0U;
                 session_process_line(ctx, "");
                 session_clear_input_without_prompt(ctx);
                 if (ctx->should_exit) {

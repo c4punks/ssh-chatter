@@ -1029,8 +1029,24 @@ static bool session_telnet_collect_line(session_ctx_t *ctx, char *buffer,
             continue;
         }
 
-        if (glyph_count < sizeof(glyph_sizes)) {
-            glyph_sizes[glyph_count++] = (unsigned char)encoded_len;
+        /* Track each decoded UTF-8 codepoint separately so backspace and
+         * masking stay aligned when one byte emits multiple characters (e.g.,
+         * aborted UTF-8 recovery "?A" or flushed streaming AUTO bytes). */
+        size_t span_offset = 0U;
+        size_t span_glyphs = 0U;
+        while (span_offset < encoded_len) {
+            uint32_t cp = 0U;
+            size_t cp_len = session_utf8_decode_codepoint(
+                (const unsigned char *)&encoded[span_offset],
+                encoded_len - span_offset, &cp);
+            if (cp_len == 0U || span_offset + cp_len > encoded_len) {
+                cp_len = 1U;
+            }
+            if (glyph_count < sizeof(glyph_sizes)) {
+                glyph_sizes[glyph_count++] = (unsigned char)cp_len;
+            }
+            span_offset += cp_len;
+            ++span_glyphs;
         }
 
         memcpy(&buffer[written], encoded, encoded_len);
@@ -1038,8 +1054,10 @@ static bool session_telnet_collect_line(session_ctx_t *ctx, char *buffer,
         buffer[written] = '\0';
 
         if (mask_input) {
-            const char mask = '*';
-            session_channel_write(ctx, &mask, 1U);
+            for (size_t g = 0U; g < span_glyphs; ++g) {
+                const char mask = '*';
+                session_channel_write(ctx, &mask, 1U);
+            }
         } else {
             session_channel_write(ctx, encoded, encoded_len);
         }

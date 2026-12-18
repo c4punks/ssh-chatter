@@ -291,6 +291,33 @@ TEST(east_asian_chrs_kludges_decode_to_utf8)
         CHECK_STR_EQ(parsed.body, "𠀀测试");
         ftn_message_free(&parsed);
     }
+    /* SJIS preserves SHIFT_JIS mappings (U+301C / U+00A5), while explicit
+     * CP932 uses Windows-31J mappings (U+FF5E / backslash). */
+    {
+        char raw_sjis[] =
+            "AREA:JP\r\x01MSGID: 6:730/1 6\r\x01" "CHRS: SJIS 2\r"
+            "\x81\x60\\\rSEEN-BY: 730/1\r";
+        ftn_packed_msg_t packed = {0};
+        packed.body = raw_sjis;
+        packed.body_len = strlen(raw_sjis);
+        ftn_message_t parsed;
+        CHECK(ftn_message_from_packed(&packed, &parsed));
+        CHECK_STR_EQ(parsed.charset, "SHIFT_JIS");
+        CHECK_STR_EQ(parsed.body, "\xE3\x80\x9C\xC2\xA5");
+        ftn_message_free(&parsed);
+
+        char raw_cp932[] =
+            "AREA:JP\r\x01MSGID: 6:730/1 7\r\x01" "CHRS: CP932 2\r"
+            "\x81\x60\\\rSEEN-BY: 730/1\r";
+        ftn_packed_msg_t packed2 = {0};
+        packed2.body = raw_cp932;
+        packed2.body_len = strlen(raw_cp932);
+        ftn_message_t parsed2;
+        CHECK(ftn_message_from_packed(&packed2, &parsed2));
+        CHECK_STR_EQ(parsed2.charset, "CP932");
+        CHECK_STR_EQ(parsed2.body, "\xEF\xBD\x9E\\");
+        ftn_message_free(&parsed2);
+    }
 }
 
 TEST(netmail_has_no_area)

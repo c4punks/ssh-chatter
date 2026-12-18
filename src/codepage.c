@@ -467,9 +467,13 @@ static size_t session_codepage_mbcs_to_utf8(session_codepage_t codepage,
             return 1U + rest;
         }
 
-        /* GB18030 4-byte sequence (0x81..0xFE, 0x30..0x39, 0x81..0xFE, 0x30..0x39). */
-        if (codepage == SESSION_CODEPAGE_GB18030 && byte >= 0x30U &&
-            byte <= 0x39U) {
+        /* GB18030 4-byte sequence (0x81..0xFE, 0x30..0x39, 0x81..0xFE, 0x30..0x39).
+         * Also accepted under CP936 so streaming AUTO sessions that start with
+         * shared 2-byte GBK characters (e.g. 中) can still decode later 4-byte
+         * GB18030 characters while preserving CP936's single-byte 0x80 Euro. */
+        if ((codepage == SESSION_CODEPAGE_GB18030 ||
+             codepage == SESSION_CODEPAGE_CP936) &&
+            byte >= 0x30U && byte <= 0x39U) {
             context->pending[1] = byte;
             context->state = 2;
             return 0U;
@@ -511,7 +515,8 @@ static size_t session_codepage_mbcs_to_utf8(session_codepage_t codepage,
             return written;
         }
 
-        if (codepage == SESSION_CODEPAGE_GB18030) {
+        if (codepage == SESSION_CODEPAGE_GB18030 ||
+            codepage == SESSION_CODEPAGE_CP936) {
             if (byte >= 0x81U && byte <= 0xFEU) {
                 context->pending[2] = byte;
                 context->state = 3;
@@ -528,14 +533,16 @@ static size_t session_codepage_mbcs_to_utf8(session_codepage_t codepage,
         }
     }
 
-    if (context->state == 3 && codepage == SESSION_CODEPAGE_GB18030) {
+    if (context->state == 3 &&
+        (codepage == SESSION_CODEPAGE_GB18030 ||
+         codepage == SESSION_CODEPAGE_CP936)) {
         const unsigned char b0 = context->pending[0];
         const unsigned char b1 = context->pending[1];
         const unsigned char b2 = context->pending[2];
         unsigned char quad[4] = {b0, b1, b2, byte};
         session_codepage_context_reset(context);
-        size_t used = session_codepage_iconv_strict(codepage, quad, 4U, output,
-                                                    capacity);
+        size_t used = session_codepage_iconv_strict(SESSION_CODEPAGE_GB18030,
+                                                    quad, 4U, output, capacity);
         if (used > 0U) {
             return used;
         }
@@ -727,7 +734,6 @@ bool session_codepage_from_name(const char *name, session_codepage_t *out)
         {"cp950", SESSION_CODEPAGE_CP950},
         {"big5", SESSION_CODEPAGE_CP950},
         {"big-5", SESSION_CODEPAGE_CP950},
-        {"big5-hkscs", SESSION_CODEPAGE_CP950},
         {"cn-big5", SESSION_CODEPAGE_CP950},
         {"ms950", SESSION_CODEPAGE_CP950},
         {"cp1251", SESSION_CODEPAGE_CP1251},
@@ -821,6 +827,22 @@ const char *session_codepage_iconv_name(session_codepage_t codepage)
     }
 }
 
+static bool session_codepage_is_disallowed_c1(session_codepage_t codepage,
+                                              unsigned char byte)
+{
+    switch (codepage) {
+    case SESSION_CODEPAGE_EUC_KR:
+        return byte >= 0x80U && byte <= 0x9FU;
+    case SESSION_CODEPAGE_EUC_JP:
+        return (byte >= 0x80U && byte <= 0x8DU) ||
+               (byte >= 0x90U && byte <= 0x9FU);
+    case SESSION_CODEPAGE_CP950:
+        return byte == 0x80U;
+    default:
+        return false;
+    }
+}
+
 size_t session_codepage_to_utf8(session_codepage_t codepage,
                                 const unsigned char *input, size_t input_length,
                                 char *output, size_t output_capacity)
@@ -870,12 +892,39 @@ size_t session_codepage_to_utf8(session_codepage_t codepage,
     char *output_cursor = output;
     size_t output_remaining = output_capacity;
 
-    while (input_remaining > 0U) {
-        size_t result = iconv(descriptor, (char **)&input_cursor,
-                              &input_remaining, &output_cursor,
+    while (input_remaining > 0U && output_remaining > 0U) {
+        /* Reject standalone C1 bytes that glibc EUC-KR/EUC-JP/CP950 pass
+         * through as U+008x; none of these bytes can appear as valid trail
+         * bytes in those encodings, so splitting before them preserves valid
+         * multi-byte characters and matches session_codepage_byte_to_utf8(). */
+        if (session_codepage_is_disallowed_c1(
+                codepage, (unsigned char)input_cursor[0])) {
+            *output_cursor++ = '?';
+            --output_remaining;
+            ++input_cursor;
+            --input_remaining;
+            continue;
+        }
+
+        size_t chunk_len = 0U;
+        while (chunk_len < input_remaining &&
+               !session_codepage_is_disallowed_c1(
+                   codepage, (unsigned char)input_cursor[chunk_len])) {
+            ++chunk_len;
+        }
+        const bool has_more_after_chunk = chunk_len < input_remaining;
+
+        const char *chunk_cursor = input_cursor;
+        size_t chunk_remaining = chunk_len;
+        size_t result = iconv(descriptor, (char **)&chunk_cursor,
+                              &chunk_remaining, &output_cursor,
                               &output_remaining);
+        const size_t consumed = chunk_len - chunk_remaining;
+        input_cursor += consumed;
+        input_remaining -= consumed;
+
         if (result != (size_t)-1) {
-            break;
+            continue;
         }
         if (errno == E2BIG) {
             /* Keep all complete UTF-8 characters converted so far. */
@@ -892,11 +941,19 @@ size_t session_codepage_to_utf8(session_codepage_t codepage,
             continue;
         }
         if (errno == EINVAL) {
-            /* Incomplete trailing multi-byte sequence at end of buffer. */
-            if (output_remaining > 0U) {
-                *output_cursor++ = '?';
-                --output_remaining;
+            if (output_remaining == 0U) {
+                break;
             }
+            *output_cursor++ = '?';
+            --output_remaining;
+            if (has_more_after_chunk) {
+                /* Incomplete lead byte immediately preceding a disallowed C1
+                 * byte: advance past the lead byte and continue decoding. */
+                ++input_cursor;
+                --input_remaining;
+                continue;
+            }
+            /* Incomplete trailing multi-byte sequence at end of buffer. */
             break;
         }
         break;
@@ -1378,8 +1435,8 @@ session_codepage_t session_codepage_detect_auto(const unsigned char *input,
                 } else if (strncasecmp(charset, "CP852", 5) == 0) {
                     result = SESSION_CODEPAGE_CP852;
                 }
-                uchardet_delete(ud);
                 if (result != SESSION_CODEPAGE_AUTO) {
+                    uchardet_delete(ud);
                     return result;
                 }
             }
@@ -1514,11 +1571,11 @@ size_t session_utf8_to_codepage_chunk(session_codepage_t codepage,
                 }
                 boundary += step;
             }
-            if (boundary > 0U) {
-                to_copy = boundary;
-            }
+            to_copy = boundary;
         }
-        memcpy(output, input, to_copy);
+        if (to_copy > 0U) {
+            memcpy(output, input, to_copy);
+        }
         if (consumed_out != nullptr) {
             *consumed_out = to_copy;
         }

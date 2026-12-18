@@ -124,8 +124,9 @@ size_t session_codepage_to_utf8(session_codepage_t codepage,
                                 char *output, size_t output_capacity);
 
 /**
- * Convert bytes from UTF-8 to a specified code page using iconv, advancing
- * through unmappable codepoints with a single '?' replacement per codepoint.
+ * Convert bytes from UTF-8 to a specified code page using iconv with
+ * transliteration (`//TRANSLIT`) where supported, replacing any remaining
+ * unconvertible codepoints with a single '?'.
  * 
  * @param codepage The target code page
  * @param input Input bytes in UTF-8
@@ -140,8 +141,10 @@ size_t session_utf8_to_codepage(session_codepage_t codepage, const char *input,
 
 /**
  * Incremental UTF-8 -> code page conversion for chunked output writers.
- * Converts as many complete UTF-8 codepoints as fit in output_capacity and
- * reports how many input bytes were consumed in *consumed_out.
+ * Uses transliteration (`//TRANSLIT`) where supported and replaces conversion
+ * errors with a single '?' per unconvertible codepoint. Converts as many
+ * complete UTF-8 codepoints as fit in output_capacity and reports how many
+ * input bytes were consumed in *consumed_out.
  * Returns the number of output bytes written.
  */
 size_t session_utf8_to_codepage_chunk(session_codepage_t codepage,

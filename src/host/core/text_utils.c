@@ -203,7 +203,7 @@ static void session_format_help_line(session_ctx_t *ctx,
     }
 
     const char *prefix = session_command_prefix(ctx);
-    char label[128];
+    char label[256];
     label[0] = '\0';
 
     if (entry->kind == SESSION_HELP_ENTRY_COMMAND) {

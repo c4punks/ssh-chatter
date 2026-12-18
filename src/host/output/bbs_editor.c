@@ -1779,6 +1779,8 @@ static void session_set_input_text(session_ctx_t *ctx, const char *text)
 
     ctx->input_length = 0U;
     memset(ctx->input_buffer, 0, sizeof(ctx->input_buffer));
+    ctx->codepage_ctx = (session_codepage_context_t){0};
+    ctx->multibyte_input_length = 0U;
 
     if (text != nullptr && text[0] != '\0') {
         const size_t len = strnlen(text, sizeof(ctx->input_buffer) - 1U);
@@ -1862,17 +1864,32 @@ static size_t session_utf8_prev_char_len(const char *buffer, size_t length)
     return 1U;
 }
 
+static bool session_codepoint_is_combining_mark(uint32_t cp)
+{
+    return (cp >= 0x0300U && cp <= 0x036FU) ||
+           (cp >= 0x1AB0U && cp <= 0x1AFFU) ||
+           (cp >= 0x1DC0U && cp <= 0x1DFFU) ||
+           (cp >= 0x20D0U && cp <= 0x20FFU) ||
+           (cp >= 0x302AU && cp <= 0x302DU) ||
+           (cp >= 0x3099U && cp <= 0x309AU) ||
+           (cp >= 0xFE00U && cp <= 0xFE0FU) ||
+           (cp >= 0xFE20U && cp <= 0xFE2FU);
+}
+
 static bool session_codepoint_is_east_asian_wide(uint32_t cp)
 {
     return (cp >= 0x1100U && cp <= 0x115FU) ||
-           (cp >= 0x2E80U && cp <= 0x303EU) ||
-           (cp >= 0x3041U && cp <= 0x33FFU) ||
+           (cp >= 0x2E80U && cp <= 0x3029U) ||
+           (cp >= 0x302EU && cp <= 0x303EU) ||
+           (cp >= 0x3041U && cp <= 0x3098U) ||
+           (cp >= 0x309BU && cp <= 0x33FFU) ||
            (cp >= 0x3400U && cp <= 0x4DBFU) ||
            (cp >= 0x4E00U && cp <= 0xA4CFU) ||
            (cp >= 0xA960U && cp <= 0xA97FU) ||
            (cp >= 0xAC00U && cp <= 0xD7A3U) ||
            (cp >= 0xF900U && cp <= 0xFAFFU) ||
-           (cp >= 0xFE10U && cp <= 0xFE6FU) ||
+           (cp >= 0xFE10U && cp <= 0xFE1FU) ||
+           (cp >= 0xFE30U && cp <= 0xFE6FU) ||
            (cp >= 0xFF01U && cp <= 0xFF60U) ||
            (cp >= 0xFFE0U && cp <= 0xFFE6U) ||
            (cp >= 0x20000U && cp <= 0x3FFFFU);
@@ -1892,6 +1909,9 @@ static int session_utf8_char_width(const char *bytes, size_t length)
     }
     if (codepoint < 0x80U) {
         return 1;
+    }
+    if (session_codepoint_is_combining_mark(codepoint)) {
+        return 0;
     }
 
     /* Check East Asian wide ranges directly so backspace width remains 2
@@ -1943,6 +1963,8 @@ static void session_clear_input_base(session_ctx_t *ctx, bool render_prompt)
 
     ctx->input_length = 0U;
     memset(ctx->input_buffer, 0, sizeof(ctx->input_buffer));
+    ctx->codepage_ctx = (session_codepage_context_t){0};
+    ctx->multibyte_input_length = 0U;
     ctx->input_history_position = -1;
     ctx->input_escape_active = false;
     ctx->input_escape_length = 0U;

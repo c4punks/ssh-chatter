@@ -609,7 +609,6 @@ void session_handle_retro(session_ctx_t *ctx, const char *arguments)
         }
 
         if (has_codepage) {
-            ctx->active_codepage = requested_codepage;
             ctx->codepage_ctx = (session_codepage_context_t){0};
             ctx->multibyte_input_length = 0U;
             if (requested_codepage == SESSION_CODEPAGE_UTF8) {
@@ -618,6 +617,7 @@ void session_handle_retro(session_ctx_t *ctx, const char *arguments)
                     ctx, "Retro keyboard disabled (UTF-8 input).");
                 return;
             }
+            ctx->active_codepage = requested_codepage;
             ctx->cp437_input_enabled = true;
             char status[SSH_CHATTER_MESSAGE_LIMIT];
             snprintf(status, sizeof(status),

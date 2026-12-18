@@ -478,8 +478,8 @@ static const char *ftn_charset_iconv_name(const char *chrs)
         {"EUC-KR", "EUC-KR"},      {"EUCKR", "EUC-KR"},
         {"KS_C_5601", "EUC-KR"},   {"KSC5601", "EUC-KR"},
         {"JOHAB", "JOHAB"},        {"CP1361", "JOHAB"},
-        {"CP932", "CP932"},        {"SJIS", "CP932"},
-        {"SHIFT_JIS", "CP932"},    {"SHIFT-JIS", "CP932"},
+        {"CP932", "CP932"},        {"SJIS", "SHIFT_JIS"},
+        {"SHIFT_JIS", "SHIFT_JIS"}, {"SHIFT-JIS", "SHIFT_JIS"},
         {"EUC-JP", "EUC-JP"},      {"EUCJP", "EUC-JP"},
         {"CP936", "CP936"},        {"GBK", "GBK"},
         {"GB2312", "GBK"},         {"GB18030", "GB18030"},
@@ -523,6 +523,14 @@ static iconv_t ftn_iconv_open_to_utf8(const char *charset)
         }
     } else if (strcasecmp(charset, "CP932") == 0) {
         static const char *const kAlt[] = {"SHIFT_JIS", "SJIS"};
+        for (size_t idx = 0U; idx < sizeof(kAlt) / sizeof(kAlt[0]); ++idx) {
+            cd = iconv_open("UTF-8", kAlt[idx]);
+            if (cd != (iconv_t)-1) {
+                return cd;
+            }
+        }
+    } else if (strcasecmp(charset, "SHIFT_JIS") == 0) {
+        static const char *const kAlt[] = {"SJIS", "CP932"};
         for (size_t idx = 0U; idx < sizeof(kAlt) / sizeof(kAlt[0]); ++idx) {
             cd = iconv_open("UTF-8", kAlt[idx]);
             if (cd != (iconv_t)-1) {
