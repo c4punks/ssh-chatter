@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  linux-binary:
+    name: Build and publish Linux binary
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch submodules
+        run: git submodule update --init --depth 1 lib/inih lib/libttak
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssh-dev libcurl4-openssl-dev \
+            libssl-dev liblz4-dev libuchardet-dev libicu-dev
+
+      - name: Build portable binary
+        run: make -j"$(nproc)" PORTABLE=1 ssh-chatter
+
+      - name: Smoke-test binary
+        run: ./ssh-chatter -V
+
+      - name: Package release archive
+        run: bash scripts/package_release.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/*.tar.gz dist/*.sha256 \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag

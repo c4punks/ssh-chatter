@@ -151,6 +151,21 @@ make SANITIZE=address,undefined unit-test       # ASan + UBSan, leaks included
 
 The sanitizer build lives under `build/sanitize/` and does not touch the regular objects. CI runs both on every push and pull request.
 
+### Release archives
+
+Tagged releases publish a GNU/Linux x86-64 tarball built with `make PORTABLE=1`; this replaces the
+default host-specific `-march=native` tuning with the portable x86-64 baseline. The archive is not
+statically linked and expects compatible system libraries for libssh, libcurl/OpenSSL, lz4, ICU, and
+uchardet; build from source if your distribution provides incompatible versions. The tarball contains the
+`ssh-chatter` executable, `README.md`, and `LICENSE`.
+
+The same layout can be produced locally after building the binary:
+
+```bash
+make PORTABLE=1 ssh-chatter
+./scripts/package_release.sh 2.0.0
+```
+
 ### Using the shared translation backend
 
 The shared object reuses the server's C translation pipeline (including ANSI placeholder preservation) so other processes can

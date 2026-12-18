@@ -3,6 +3,15 @@ ENABLE_GC ?= 0
 # LTO currently triggers a TLS type mismatch inside libttak when linking ssh-chatter.
 # Keep it opt-in so the default build remains stable.
 ENABLE_LTO ?= 1
+# Release builds can opt into a portable x86-64 baseline instead of host-specific tuning.
+PORTABLE ?= 0
+PORTABLE_MODE := $(if $(filter 1,$(PORTABLE)),portable,default)
+PORTABLE_CFLAGS :=
+PORTABLE_NO_NATIVE :=
+ifeq ($(filter 1,$(PORTABLE)),1)
+PORTABLE_CFLAGS := -march=x86-64 -mtune=generic
+PORTABLE_NO_NATIVE := -march=native -mtune=native
+endif
 
 # The C compiler to use
 CC := gcc
@@ -18,7 +27,7 @@ LTO_JOBS := $(shell jobs=$$(( $(LTO_NPROC) / 4 )); if [ $$jobs -lt 1 ]; then job
 # ==============================================================================
 SRC_DIR := src
 INCLUDE_DIR := include
-BUILD_DIR := build
+BUILD_DIR := build/$(PORTABLE_MODE)
 TTAK_DIR := lib/libttak
 INIH_DIR := lib/inih
 DOORGAME_DIR := lib/doorgame
@@ -105,7 +114,8 @@ CFLAGS = -std=c2x -Ofast \
               -fdelete-null-pointer-checks \
               -MMD -MP
 
-CFLAGS += $(CFLAGS_EXTRA)
+CFLAGS += $(CFLAGS_EXTRA) $(PORTABLE_CFLAGS)
+CFLAGS := $(filter-out $(PORTABLE_NO_NATIVE),$(CFLAGS))
 
 # ==============================================================================
 # LINKER FLAGS (LDFLAGS) - Extreme Security and Optimization
@@ -254,7 +264,7 @@ unit-test: $(UNIT_TEST_BINS) $(DISPLAY_TEST_TARGET)
 	exit $$status
 
 $(TTAK_LIB):
-	$(MAKE) -C $(TTAK_DIR) all EXTRA_CFLAGS="$(CFLAGS_EXTRA)" EXTRA_LDFLAGS="$(LDFLAGS_EXTRA)"
+	$(MAKE) -C $(TTAK_DIR) all EXTRA_CFLAGS="$(CFLAGS_EXTRA) $(PORTABLE_CFLAGS)" EXTRA_LDFLAGS="$(LDFLAGS_EXTRA)"
 
 # Rule for compiling object files
 $(BUILD_DIR)/%.o: %.c
