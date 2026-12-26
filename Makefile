@@ -156,7 +156,9 @@ endif
 SANITIZE ?=
 ifneq ($(SANITIZE),)
 comma := ,
-BUILD_DIR := build/sanitize
+# Never reuse an object/test binary built with another sanitizer set (or
+# PORTABLE mode): make tracks timestamps, not compiler flag changes.
+BUILD_DIR := build/sanitize/$(PORTABLE_MODE)/$(subst $(comma),-,$(SANITIZE))
 SANITIZE_FLAGS := -fsanitize=$(SANITIZE) -fno-sanitize-recover=all \
                   -fno-omit-frame-pointer -funwind-tables -O1
 CFLAGS := $(filter-out -Ofast -fomit-frame-pointer -fno-asynchronous-unwind-tables \
