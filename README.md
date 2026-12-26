@@ -149,7 +149,11 @@ make unit-test                                  # regular build
 make SANITIZE=address,undefined unit-test       # ASan + UBSan, leaks included
 ```
 
-The sanitizer build lives under `build/sanitize/` and does not touch the regular objects. CI runs both on every push and pull request.
+Sanitized unit-test objects and binaries live under
+`build/sanitize/<build-mode>/<sanitizer-set>/` (for example,
+`build/sanitize/default/address-undefined/`). Switching sanitizer sets or
+portable mode uses separate paths without touching the regular objects.
+CI runs the regular and ASan + UBSan unit tests on every push and pull request.
 
 ### Release archives
 
